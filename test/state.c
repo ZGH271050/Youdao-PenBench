@@ -282,8 +282,37 @@ static void voltage_checks(void){
 }
 void clock_checks(void);
 
+static void live_temperature_checks(void){
+    Screen u={.view=HOME,.left=8,.right=552,.selection=ALL,.choice=1600,.choice_mv=1000};
+    int n=requests;
+    boost_refresh(&u.boost);
+    assert(!confirm_temperatures(&u,38851,3200));
+    tap(&u,55,141);
+    assert(u.view==FREQ_CONFIRM && u.live_soc==-1 && u.live_battery==-1);
+    int pair=u.confirm_target;
+    uint64_t delay=u.confirm_after;
+    assert(pair==confirm_pair(1600,1000) && delay);
+    assert(confirm_temperatures(&u,38851,3200) && u.live_soc==388 && u.live_battery==320);
+    assert(!confirm_temperatures(&u,38899,3209));
+    assert(confirm_temperatures(&u,38899,3210) && u.live_soc==388 && u.live_battery==321);
+    assert(confirm_temperatures(&u,38900,3210) && u.live_soc==389 && u.live_battery==321);
+    assert(confirm_temperatures(&u,74999,4499) && u.live_soc==749 && u.live_battery==449);
+    assert(confirm_temperatures(&u,75000,4500) && u.live_soc==750 && u.live_battery==450);
+    assert(confirm_temperatures(&u,-1,3200) && u.live_soc==-1 && u.live_battery==320);
+    assert(confirm_temperatures(&u,40250,-1) && u.live_soc==402 && u.live_battery==-1);
+    assert(confirm_temperatures(&u,INT32_MAX,INT32_MIN) && u.live_soc==-1 && u.live_battery==-1);
+    assert(confirm_temperatures(&u,0,0) && u.live_soc==0 && u.live_battery==0);
+    assert(u.confirm_target==pair && u.confirm_after==delay && n==requests);
+    tap(&u,110,141);
+    assert(u.view==HOME && !u.confirm_target && !confirm_temperatures(&u,50000,4500));
+    tap(&u,55,141);
+    assert(u.view==FREQ_CONFIRM && u.live_soc==-1 && u.live_battery==-1);
+    stop(&u);assert(u.view==HOME && n==requests && !u.confirm_target);
+    puts("OK: live sensor scales, precision, CPU and battery refresh, both thresholds, read failures and fresh entry, no requests");
+}
 void state_checks(void){
     clock_checks();
+    live_temperature_checks();
     grid_checks();
     stock_checks();
     voltage_checks();
