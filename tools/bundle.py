@@ -16,5 +16,5 @@ for key, value in [('VERSION',version),('SIZE',str(len(package))),('SHA256',dige
 (out/(name+'.amr')).write_bytes(package)
 with zipfile.ZipFile(out/(name+'.zip'),'w',zipfile.ZIP_DEFLATED) as z:
     z.writestr(name+'.amr',package)
-    z.writestr(name+'-选频指南.html',guide.encode('utf8'))
+    z.writestr(name+'-选频与调压指南.html',guide.encode('utf8'))
 print(name,digest)
