@@ -252,29 +252,47 @@ static void mode_tap(Screen *u,int mode){
     if(mode==M_MANUAL)apply_full(u,target_mhz(u),target_mv(u),0);
     else if(!boost_request(&u->boost,M_SCAN,DEFAULT_MHZ,DEFAULT_MV,0) && !u->boost.reason)u->notice=9;
 }
-enum { CHIP_X=10, CHIP_Y=40, CHIP_DX=68, CHIP_DY=39, CHIP_W=64, CHIP_H=35, COLS=8 };
+// Row 1 starts with a stop shortcut. Row 2 covers 1400..1600 MHz.
+enum { CHIP_X=10, CHIP_Y=40, CHIP_DX=109, CHIP_DY=39, CHIP_W=104, CHIP_H=35, COLS=5 };
+_Static_assert(RATE_COUNT+1==2*COLS,"frequency tiles");
 static int chip_at(int x,int y){
     x-=CHIP_X;y-=CHIP_Y;
     if(x<0 || y<0 || x>=COLS*CHIP_DX || y>=2*CHIP_DY ||
        x%CHIP_DX>=CHIP_W || y%CHIP_DY>=CHIP_H)return -1;
     return x/CHIP_DX+COLS*(y/CHIP_DY);
 }
-enum { VOLT_X=10, VOLT_DX=91, VOLT_W=85, VOLT_Y=42, VOLT_H=47 };
+// One full-height stock tile and two rows of five raised setpoints.
+enum { VOLT_X=10, VOLT_DX=91, VOLT_W=85, VOLT_Y=CHIP_Y, VOLT_H=CHIP_H };
+_Static_assert(MV_COUNT==1+2*COLS,"voltage tiles");
+typedef struct {int x,y,w,h;} Tile;
+static Tile volt_tile(int i){
+    if(!i)return (Tile){VOLT_X,VOLT_Y,VOLT_W,CHIP_DY+VOLT_H};
+    return (Tile){VOLT_X+(1+(i-1)%COLS)*VOLT_DX,VOLT_Y+(i-1)/COLS*CHIP_DY,VOLT_W,VOLT_H};
+}
+static int volt_at(int x,int y){
+    for(int i=0;i<MV_COUNT;i++){
+        Tile t=volt_tile(i);
+        if(x>=t.x && x<t.x+t.w && y>=t.y && y<t.y+t.h)return DEFAULT_MV+i*MV_STEP;
+    }
+    return 0;
+}
 static int save_width(const Screen *u){return u->right-u->left<400?88:130;}
 static int volt_width(const Screen *u){return u->right-u->left<400?99:148;}
 static int volt_left(const Screen *u){return u->right-save_width(u)-6-volt_width(u);}
 static int confirm_width(const Screen *u){return (u->right-u->left-10)/2;}
+static int cancel_width(const Screen *u){return u->right-u->left<400?66:108;}
+static int select_width(const Screen *u){return u->right-u->left<400?119:150;}
 static void freq_tap(Screen *u,int x,int y){
     int back=y<39 && x<48;
     int bottom=y>=120 && y<164 && x>=u->left && x<u->right;
     if(u->view==VOLT_PICK){
-        if(back || (bottom && x<u->left+confirm_width(u))){u->view=FREQ_PICK;return;}
-        if(x>=187 && x<321 && y>=3 && y<36){u->draft_mv=DEFAULT_MV;return;}
-        int dx=x-VOLT_X;
-        if(dx>=0 && dx<MV_COUNT*VOLT_DX && dx%VOLT_DX<VOLT_W && y>=VOLT_Y && y<VOLT_Y+VOLT_H){
-            u->draft_mv=DEFAULT_MV+dx/VOLT_DX*MV_STEP;return;
+        if(back || (bottom && x<u->left+cancel_width(u))){u->view=FREQ_PICK;return;}
+        int mv=volt_at(x,y);
+        if(mv){
+            if(confirm_pair(u->edit,mv))u->draft_mv=mv;
+            return;
         }
-        if(bottom && x>=u->right-confirm_width(u) && valid_mv(u->draft_mv)){
+        if(bottom && x>=u->right-select_width(u) && confirm_pair(u->edit,u->draft_mv)){
             u->edit_mv=u->draft_mv;u->view=FREQ_PICK;
         }
         return;
@@ -297,12 +315,26 @@ static void freq_tap(Screen *u,int x,int y){
     }
     if(back){u->view=HOME;return;}
     int index=chip_at(x,y);
-    if(index>=0){u->edit=full_rates[index].mhz;return;}
+    if(index>=0){u->edit=index?full_rates[index-1].mhz:STOCK_MHZ;return;}
     if(x>=187 && x<321 && y>=3 && y<36){u->edit=DEFAULT_MHZ;u->edit_mv=DEFAULT_MV;return;}
-    if(bottom && x>=volt_left(u) && x<volt_left(u)+volt_width(u) && !u->boost.busy){
+    if(!bottom || u->boost.busy)return;
+    int save=x>=u->right-save_width(u);
+    if(u->edit==STOCK_MHZ){
+        // A stop is not a new target. Do not replace the saved pair, raise a
+        // voltage or turn on a mode, even if the previous worker just exited.
+        if(!save)return;
+        int previous=u->boost.mode;
+        boost_refresh(&u->boost);
+        u->view=HOME;
+        if(u->boost.busy || u->boost.orphan || u->boost.mode!=previous)u->notice=9;
+        else if(previous!=M_OFF && !boost_request(&u->boost,M_OFF,STOCK_MHZ,DEFAULT_MV,0)
+                && !u->boost.reason)u->notice=9;
+        return;
+    }
+    if(x>=volt_left(u) && x<volt_left(u)+volt_width(u)){
         u->draft_mv=u->edit_mv;u->view=VOLT_PICK;return;
     }
-    if(!bottom || x<u->right-save_width(u) || u->boost.busy || !confirm_pair(u->edit,u->edit_mv))return;
+    if(!save || !confirm_pair(u->edit,u->edit_mv))return;
     int was_full=u->boost.mode==M_MANUAL;
     int old_mhz=u->boost.mhz,old_mv=u->boost.mv;
     boost_refresh(&u->boost);
@@ -544,9 +576,13 @@ static void frequency_header(Surface s,const Screen *u){
     int confirm=u->view==FREQ_CONFIRM,volt=u->view==VOLT_PICK;
     back(s);
     text(s,46,18,18,WHITE,confirm?"确认全程超频":volt?"DCDC2 电压":"全程选频");
-    if(!confirm){
-        if(!volt)text(s,126,19,14,MUTED,"GHz");
-        button(s,187,3,134,33,volt?"恢复原压":"重置频率电压",2);
+    if(volt){
+        char target[48];
+        snprintf(target,sizeof target,"目标 %.3f GHz",u->edit/1000.);
+        center(s,254,18,16,rate_color(u->edit),target);
+    }else if(!confirm){
+        text(s,126,19,14,MUTED,"GHz");
+        button(s,187,3,134,33,"重置频率电压",2);
     }else{
         char stops[64];
         snprintf(stops,sizeof stops,"CPU %d°C  ·  电池 %d°C",OC_SOC_C,OC_BAT_C);
@@ -559,48 +595,82 @@ static void frequency_header(Surface s,const Screen *u){
     else snprintf(live,sizeof live,"当前 %.3f GHz  ·  %.3f V",b->mhz/1000.,b->mv/1000.);
     right(s,548,18,14,b->mv>DEFAULT_MV?GOLD:PALE,live);
 }
+// Only the warning changes for these selections. No forced voltage and
+// no assumption that every lower setpoint was itself tested.
+static int restart_warning(int mhz,int mv){
+    return (mhz==1600 && mv<=950) || (mhz==1400 && mv==DEFAULT_MV);
+}
+static const char *restart_note(int mhz,int mv,int compact){
+    if(mhz==1400)return "原压曾重启";
+    if(mv==950)return compact?"此组合曾重启":"本机尝试此组合时曾重启";
+    return compact?"0.950 V 曾重启":"此频率配 0.950 V 时曾重启";
+}
 static void voltage_page(Surface s,Screen *u){
     frequency_header(s,u);
-    char str[72];
+    char str[96];
+    int valid=confirm_pair(u->edit,u->draft_mv)!=0;
     for(int i=0;i<MV_COUNT;i++){
-        int mv=DEFAULT_MV+i*MV_STEP,x=VOLT_X+i*VOLT_DX,chosen=mv==u->draft_mv;
-        uint32_t c=i==0?MINT:i==MV_COUNT-1?BAD:GOLD;
-        box(s,x,VOLT_Y,VOLT_W,VOLT_H,9,chosen?c:mix(BG,c,36));
+        Tile t=volt_tile(i);
+        int mv=DEFAULT_MV+i*MV_STEP,chosen=mv==u->draft_mv;
+        uint32_t c=restart_warning(u->edit,mv) || mv>950?BAD:!i?MINT:GOLD;
+        box(s,t.x,t.y,t.w,t.h,9,chosen?c:mix(BG,c,36));
         snprintf(str,sizeof str,"%.3f V",mv/1000.);
-        center(s,x+VOLT_W/2,VOLT_Y+14,16,chosen?BG:WHITE,str);
-        if(i)snprintf(str,sizeof str,"+%d mV",mv-DEFAULT_MV);
-        else strcpy(str,"原压");
-        center(s,x+VOLT_W/2,VOLT_Y+33,12,chosen?BG:c,str);
+        center(s,t.x+t.w/2,t.y+(i?17:24),16,chosen?BG:WHITE,str);
+        if(!i)center(s,t.x+t.w/2,t.y+49,14,chosen?BG:c,"原压");
     }
-    center(s,280,103,14,PALE,"只用于全程超频  ·  可能共用供电，加压可能损坏硬件");
-    int w=confirm_width(u);
-    button(s,u->left,120,w,44,"取消",2);
+    int cancel=cancel_width(u),pick=select_width(u),compact=u->right-u->left<400;
+    int mid=(u->left+cancel+u->right-pick)/2;
+    button(s,u->left,120,cancel,44,"取消",2);
+    int warn=restart_warning(u->edit,u->draft_mv);
+    if(warn)strcpy(str,restart_note(u->edit,u->draft_mv,compact));
+    else if(!valid)strcpy(str,"请选择电压");
+    else if(u->draft_mv==DEFAULT_MV)strcpy(str,"原压 0.900 V");
+    else snprintf(str,sizeof str,compact?"加压 +%d mV":"比原压高 %d mV",u->draft_mv-DEFAULT_MV);
+    center(s,mid,130,compact?12:14,!valid || warn?BAD:u->draft_mv>DEFAULT_MV?GOLD:MINT,str);
+    center(s,mid,152,compact?12:14,PALE,compact?"加压可能损坏硬件":"供电可能共用，加压可能损坏硬件");
     snprintf(str,sizeof str,"选定 %.3f V",u->draft_mv/1000.);
-    button(s,u->right-w,120,w,44,str,1);
+    button(s,u->right-pick,120,pick,44,valid?str:"请选择电压",valid?1:3);
+}
+// Short-test notes refer only to the paired sample and this exact setpoint.
+static const char *pair_hint(const Screen *u,int compact){
+    int hz=u->edit,mv=u->edit_mv;
+    if(restart_warning(hz,mv))return restart_note(hz,mv,compact);
+    if((hz==1600 && mv==1000) || (hz==1500 && mv==950))
+        return compact?"仅测 60 秒":"仅通过一次 60 秒短测";
+    if(hz>=1550 || mv>950)return compact?"组合未验证":"这组频率和电压未验证";
+    if(mv>DEFAULT_MV)return compact?"加压需确认":"加压需确认，退出应用仍保持";
+    if(hz>1400)return "原压未验证";
+    return hz>DEFAULT_MHZ?"高档需确认":u->boost.mode==M_MANUAL?"切换先降频":
+           u->boost.mode==M_SCAN?"动态仍为原压":"只保存，不开启";
 }
 static void frequency_page(Surface s,Screen *u){
     frequency_header(s,u);
     char str[80];
-    for(int i=0;i<RATE_COUNT;i++){
+    for(int i=0;i<=RATE_COUNT;i++){
         int x=CHIP_X+i%COLS*CHIP_DX,y=CHIP_Y+i/COLS*CHIP_DY;
-        int mhz=full_rates[i].mhz,chosen=mhz==u->edit;
+        int mhz=i?full_rates[i-1].mhz:STOCK_MHZ,chosen=mhz==u->edit;
         uint32_t accent=rate_color(mhz);
         box(s,x,y,CHIP_W,CHIP_H,8,chosen?accent:mix(BG,accent,mhz<=DEFAULT_MHZ?41:33));
-        snprintf(str,sizeof str,"%.3f",mhz/1000.);
-        center(s,x+CHIP_W/2,y+17,16,chosen?BG:mhz<DEFAULT_MHZ?WHITE:accent,str);
+        snprintf(str,sizeof str,"%.2f",mhz/1000.);
+        text(s,x+12,y+17,18,chosen?BG:WHITE,str);
+        if(i)snprintf(str,sizeof str,"+%d%%",(mhz-STOCK_MHZ)/10);
+        else strcpy(str,"原频");
+        right(s,x+CHIP_W-12,y+17,12,chosen?BG:accent,str);
     }
     int w=save_width(u),x=u->left+4,compact=u->right-u->left<400;
     int full=u->boost.mode==M_MANUAL;
     uint32_t accent=rate_color(u->edit);
-    if(compact)snprintf(str,sizeof str,"%.3f GHz",u->edit/1000.);
-    else snprintf(str,sizeof str,"%.3f GHz   +%g%%",u->edit/1000.,(u->edit-STOCK_MHZ)/10.);
-    text(s,x,130,compact?14:16,accent,str);
+    if(u->edit==STOCK_MHZ){
+        text(s,x,130,compact?14:16,accent,"1.000 GHz  ·  0.900 V");
+        text(s,x,153,compact?12:14,PALE,compact?"保留上次超频目标":"恢复原频原压，保留上次超频目标");
+        const char *label=u->boost.busy?"切换中":full?"关闭全程":u->boost.mode==M_SCAN?"关闭动态":"返回首页";
+        button(s,u->right-w,120,w,44,label,u->boost.busy?3:1);
+        return;
+    }
     int raised=u->edit_mv>DEFAULT_MV,confirm=needs_confirm(u->edit,u->edit_mv);
-    int reset_risk=(u->edit==1400 || u->edit==1425) && !raised;
-    const char *hint=reset_risk?"原压曾重启":u->edit>1425 && !raised?"原压未验证":
-        raised?(compact?"加压需确认":"加压需确认，退出应用仍保持"):
-        confirm?"高档需确认":full?"切换先降频":u->boost.mode==M_SCAN?"动态仍为原压":"只保存，不开启";
-    text(s,x,153,compact?12:14,raised || u->edit>=1400?BAD:PALE,hint);
+    snprintf(str,sizeof str,compact?"%.3f GHz":"目标 %.3f GHz",u->edit/1000.);
+    text(s,x,130,compact?14:16,accent,str);
+    text(s,x,153,compact?12:14,raised || u->edit>=1400?BAD:PALE,pair_hint(u,compact));
     int vw=volt_width(u),vx=volt_left(u);
     box(s,vx,120,vw,44,9,raised?0x41292a:0x233c58);
     snprintf(str,sizeof str,"电压 %.3f V",u->edit_mv/1000.);
@@ -625,16 +695,24 @@ static void confirmation_page(Surface s,Screen *u){
     if(!raised)strcpy(value,"0.900 V  原压");
     center(s,85,94,14,WHITE,value);
     box(s,163,51,2,52,1,mix(BG,color,100));
-    const char *risk=raised?"DCDC2 可能共用，加压可能损坏硬件":
-        (u->edit==1400 || u->edit==1425)?"测试机原压此档曾重启":
-        u->edit>1425?"未验证此档原压运行":"长期稳定性未知";
+    int short_only=(u->edit==1600 && u->edit_mv==1000) || (u->edit==1500 && u->edit_mv==950);
+    int warn=restart_warning(u->edit,u->edit_mv);
+    const char *risk=warn?restart_note(u->edit,u->edit_mv,0):
+        raised?"DCDC2 可能共用，加压可能损坏硬件":
+        u->edit>1400?"本机未验证此档原压运行":"长期稳定性未知";
+    const char *evidence=warn && raised?"DCDC2 可能共用，可能损坏硬件或丢失数据。":
+        short_only?"仅通过一次 60 秒短测，可能死机或丢失数据。":
+        (u->edit>=1550 || u->edit_mv>950)?"此组合未验证，可能死机或丢失数据。":
+        "可能死机或丢失数据，请先保存重要内容。";
     text(s,180,54,16,color,risk);
-    text(s,180,78,14,WHITE,"可能死机或丢失数据，请先保存重要内容。");
+    text(s,180,78,14,WHITE,evidence);
     text(s,180,100,14,PALE,"退出应用仍保持，关闭或重启后恢复。");
     int w=confirm_width(u),waiting=u->confirm_after!=0;
     button(s,u->left,120,w,44,"取消",2);
     box(s,u->right-w,120,w,44,9,waiting?SURFACE:color);
-    center(s,u->right-w/2,141,16,waiting?MUTED:BG,waiting?"请先阅读提示":raised?"确认加压":u->prev_mode==M_MANUAL?"确认切换":"确认开启");
+    const char *label=waiting?"请先阅读提示":warn?(raised?"仍要加压":"仍要开启"):
+        raised?"确认加压":u->prev_mode==M_MANUAL?"确认切换":"确认开启";
+    center(s,u->right-w/2,141,16,waiting?MUTED:BG,label);
 }
 void update_home(Surface s,Screen *u){
     int off=u->top?0:115;

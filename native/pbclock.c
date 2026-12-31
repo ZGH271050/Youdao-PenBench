@@ -136,7 +136,8 @@ static int restore(void){
 enum { SKIP_BEFORE_WRITE=-1 };
 static int arm_clock(int (*idle)(int),int fd){
     memset(&detail,0,sizeof detail);
-    if(cancel || !goal || full_rate(goal->mhz)!=goal) return B_UNSUPPORTED;
+    if(cancel || !goal || full_rate(goal->mhz)!=goal || !confirm_pair(goal->mhz,goal_mv))return B_UNSUPPORTED;
+    if(expected_mv!=goal_mv)return B_POWER;
     int code=health();
     if(code) return code;
     if(cancel || !eligible()) return B_UNSUPPORTED;
@@ -158,7 +159,7 @@ static int arm_clock(int (*idle)(int),int fd){
     if(cancel || rd(DIV0)!=0x10009 || rd(BYPASS)!=0 || rd(SELECT)!=0xfffffefe ||
        rd(MPLL)!=goal->csr || !mux(1))return B_PATH;
     detail.stage=S_FAST;
-    // The acceptance window excludes both adjacent 25 MHz steps.
+    // Keep the tight timing window even though the picker now uses wider steps.
     if(actual()!=goal->mhz || !rate_check(goal->mhz-19,goal->mhz+9,&detail.fast))return B_RATE;
     if(!standby() || actual()!=goal->mhz)return B_COOLING;
     code=health();if(code)return code;
@@ -223,7 +224,7 @@ static int monitor(pid_t guardian,const char *asset){
     if(cancel || getppid()!=guardian)return B_INTERRUPTED;
     int cmd=0;
     if(pread(state,&cmd,4,4)!=4 || cmd || access(asset,R_OK))return B_INTERRUPTED;
-    if(!eligible() || !goal || !valid_mv(goal_mv))return B_UNSUPPORTED;
+    if(!eligible() || !goal || !confirm_pair(goal->mhz,goal_mv))return B_UNSUPPORTED;
     int pre=health();if(pre)return pre;
     *in_switch=1;
     if(goal_mv>DEFAULT_MV){
@@ -303,7 +304,7 @@ static int run_session(const char *asset,int automatic,int on,int msg[5]){
     // After an interrupted previous session only an explicit restore is valid.
     if(prior<0 || (prior && on)){publish(B_RECOVER);return B_RECOVER;}
     if(on){
-        if(!goal || !valid_mv(goal_mv) || (automatic && (goal->mhz!=DEFAULT_MHZ || goal_mv!=DEFAULT_MV))){
+        if(!goal || !confirm_pair(goal->mhz,goal_mv) || (automatic && (goal->mhz!=DEFAULT_MHZ || goal_mv!=DEFAULT_MV))){
             publish(B_UNSUPPORTED);return B_UNSUPPORTED;
         }
         if(!eligible() || access(asset,R_OK)){publish(B_UNSUPPORTED);return 4;}

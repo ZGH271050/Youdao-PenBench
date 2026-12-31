@@ -80,11 +80,12 @@ int boost_preference(int *mv){
     // Import only a still-supported 1.6.x rate. A damaged/short 1.7 record
     // must never be interpreted as an old high-frequency preference.
     if(len==8 && v[0]<=1400 && v[1]==(v[0]^0x50424631u))return (int)v[0];
-    if(len!=12 || !valid_mv((int)v[1]) || v[2]!=((v[0]<<16)^v[1]^0x50424637u))return DEFAULT_MHZ;
+    if(len!=12 || !confirm_pair((int)v[0],(int)v[1]) ||
+       v[2]!=((v[0]<<16)^v[1]^0x50424637u))return DEFAULT_MHZ;
     *mv=(int)v[1];return (int)v[0];
 }
 int boost_save(int mhz,int mv){
-    if(!full_rate(mhz) || !valid_mv(mv))return 0;
+    if(!confirm_pair(mhz,mv))return 0;
     int fd=preference_fd(O_RDWR|O_CREAT);
     if(fd<0)return 0;
     uint32_t v[3]={(uint32_t)mhz,(uint32_t)mv,((uint32_t)mhz<<16)^(uint32_t)mv^0x50424637u},back[3]={0};
