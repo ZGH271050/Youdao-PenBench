@@ -5,3 +5,11 @@
 ![跑分首页](ready162.png)
 ![16 档选频](selector162.png)
 ![旧版最高档确认提示](confirm162.png)
+## 1.7.0 开发版实机界面
+
+![首页](restored170.png)
+![选频](selector170.png)
+![调压](voltage170.png)
+![确认页](confirm170.png)
+
+确认页仅展示待选目标，实机验收时点了取消。请先阅读[风险说明](../README.md)。
