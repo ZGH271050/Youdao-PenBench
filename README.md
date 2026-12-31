@@ -1,15 +1,44 @@
-# 有道词典笔极速跑分 · PenBench 1.8.2
+# 有道词典笔极速跑分 · PenBench 1.9.1
 
 > [!WARNING]
 > **测试机曾在 1.600 GHz / 0.950 V 时重启。** 即使界面允许继续，也不能据此判断组合安全。**实验性调压功能可能损坏硬件。** DCDC2 可能与其他器件共用，CV1826 的安全电压上限尚未确认。高频或加压可能造成死机、重启、数据丢失或永久损坏。请先备份重要内容，日常跑分建议关闭两个超频开关。
 >
 > **退出应用不会停止全程超频，也不会撤销加压。没有 60 秒自动停止。** 更新、卸载或回退前，关闭全程和动态超频及视频加速，在选频页右上角核对当前值已恢复为 **1.000 GHz / 0.900 V**。如果无法恢复，请停止测试并重启设备。
 
-[下载 1.8.2 AMR](https://github.com/ZGH271050/Youdao-PenBench/releases/download/v1.8.2/PenBench-1.8.2.amr) · [安装包和离线图解](https://github.com/ZGH271050/Youdao-PenBench/releases/download/v1.8.2/PenBench-1.8.2.zip) · [本版源码](https://github.com/ZGH271050/Youdao-PenBench/archive/refs/tags/v1.8.2.zip) · [保留原厂电压的 1.6.3](https://github.com/ZGH271050/Youdao-PenBench/releases/tag/v1.6.3)
+[1.9.1 安装包](https://github.com/ZGH271050/Youdao-PenBench/releases/download/v1.9.1/PenBench-1.9.1.amr) · [1.9.1 离线图解和安装包](https://github.com/ZGH271050/Youdao-PenBench/releases/download/v1.9.1/PenBench-1.9.1.zip) · [保留原厂电压的 1.6.3](https://github.com/ZGH271050/Youdao-PenBench/releases/tag/v1.6.3) · [上一版 1.8.2](https://github.com/ZGH271050/Youdao-PenBench/releases/tag/v1.8.2)
 
-面向有道词典笔 S6 Pro 的性能测试小程序，支持 CPU、内存、软件绘图跑分和 CPU 持续压测。两个版本使用同一应用编号。只需跑分或不希望使用调压功能时，可选 1.6.3。旧版仍有超频风险。
+面向有道词典笔 S6 Pro 的性能测试小程序，支持 CPU、内存、软件绘图跑分和 CPU 持续压测。各版本使用同一应用编号。[下载 1.9.1 源码](https://github.com/ZGH271050/Youdao-PenBench/archive/refs/tags/v1.9.1.zip)。只需跑分或不希望使用调压功能时，可选 1.6.3。旧版仍有超频风险。
 
-## 1.8.2 更新与风险记录
+## 1.9.1 双曲线
+
+在「CPU 压测」页面直接点「开始压测」。绿色是整数与内存校验阶段的 GB/s，蓝色是浮点阶段的 GFLOPS。两项分别计时，同步保留最近 60 组数据，分别显示当前、平均与峰值。点一张图可放大，再点回到双图。暂停或结束后仍可查看。
+
+![实机双曲线](shots/curves191running.png)
+![放大浮点曲线](shots/curves191fpzoom.png)
+
+两项分别使用本阶段累计的工作量和时间。每轮内存输入为 2 MiB，浮点部分有 147456 条向量融合乘加或乘减，每条按 4 个通道、每通道 2 次运算计。1.9.0 的校验计时另含浮点部分，跨版本比较时请留意口径变化。
+
+应用内前 20 秒，1.9.1 强化模式的 CPU 平均忙碌率为 99.4%，芯片温升约 5.45°C。同条件下的 1.8.2 旧压测为 99.5% 和 1.05°C。[暂停查看](shots/curves191paused.png)并恢复后，测试累计运行 70 秒，校验了 74.73 GB，未检出错误，芯片最高 47.2°C。测量条件和限制见下文。
+
+## 1.9.0 强化混合压测
+
+点「CPU 压测」，默认选中「强化混合」。点「开始压测」后，CPU 交替读写两块 2 MiB 缓冲区，对每个 32 位整数做乘加，逐项比较独立生成的参考值。每轮还会核对 NEON 浮点乘加与乘减的 48 个输出。整数或内存、浮点任一校验失败，测试立即停止并标明原因。「经典浮点」保留旧版固定操作数和 GFLOPS 口径，只测吞吐量。
+
+![压测模式与暂停上限](shots/mixed190ready.png)
+![运行时的温升、峰值与校验量](shots/mixed190running.png)
+
+| 同一支 S6 Pro 实装对照 | CPU 平均忙碌率 | 5 秒温升 | 10 秒温升 | 20 秒温升 |
+|---|---:|---:|---:|---:|
+| [1.8.2 浮点](shots/base182paused.png) | 99.5% | +0.70°C | +0.70°C | +1.05°C |
+| [1.9.0 强化混合](shots/mixed190paused.png) | 99.3% | +3.39°C | +4.58°C | +5.35°C |
+
+两次都用电池供电，实际 1.000 GHz、0.900 V，亮度读数为 51。每 200 毫秒采样，温升取各时刻前两秒均温减启动前两秒均温，分别从约 40.60°C 和 40.84°C 开始。截图显示单次温度与累计计算时间，和表内统计略有不同。该读数来自芯片传感器，受内存活动和散热影响，无法直接换算 CPU 功率。
+
+另在独立进程中按正反顺序各运行一轮，20 秒平均温升为旧浮点 1.21°C、原厂离线英译中 2.62°C、强化混合 5.59°C。翻译使用固定的 60 词英文，没有启用摄像头、补光灯和纸面识别。实测范围限于这支笔和上述负载。
+
+强化模式的 GB/s 按每轮已校验的输入字节计，写出与下一轮读回不重复计量。按「暂停」保留统计并释放缓冲区，「继续」沿用起点温度与累计时间。点「结束」冻结读数，随后可重测或点「选模式」。芯片达到 75°C、电池达到 45°C、任一温度缺失、背光关闭或异常、按下笔头和进入后台都会暂停。压测不会主动开启超频或调压。零错误只覆盖完成的检查，无法证明长期稳定。六项快速跑分与成绩格式保持不变。
+
+## 选频、调压与风险记录
 
 **确认页顶部把实时温度和保护上限分成两行。** 绿色「实时温度」显示芯片与电池的传感器读数，保留一位小数，约每秒更新。读数达到对应上限会变红，读取失败显示「未读到」。橙色「保护上限」固定显示 CPU 75°C、电池 45°C。右上角单独显示当前频率和电压，左侧大字是待确认的目标。
 
@@ -17,7 +46,7 @@
 
 
 
-**选频不会自动加压。** 1.8.2 提供 9 个全程超频档和 11 个 DCDC2 电压档，99 种组合都可以手动选择。1.60 GHz 配 0.950 V 时这支笔曾重启。新版会显示警告，仍可继续选择和保存。开启高于 1.20 GHz 的档位或使用任何加压值，每次都需要确认频率与电压。
+**选频不会自动加压。** 本版提供 9 个全程超频档和 11 个 DCDC2 电压档，99 种组合都可以手动选择。1.60 GHz 配 0.950 V 时这支笔曾重启。新版会显示警告，仍可继续选择和保存。开启高于 1.20 GHz 的档位或使用任何加压值，每次都需要确认频率与电压。
 
 **默认目标为 1.200 GHz、0.900 V。** 两个开关都关闭时，实测为 1.000 GHz、0.900 V。全程模式开启后会一直保持到手动关闭、触发保护或重启，退出应用仍然有效。动态模式只用原压，目标固定为 1.200 GHz。
 
@@ -64,11 +93,11 @@
 
 ## 安装与首次测试
 
-本版用于支持第三方 AMR 小程序的 S6 Pro。使用已有的小程序安装工具打开 AMR 即可。下载 ZIP 的用户先解压，里面的 HTML 选频指南可以离线阅读。如果设备已启用 ADB 并允许使用 miniapp_cli，也可在安装包所在目录执行以下命令。
+本版用于支持第三方 AMR 小程序的 S6 Pro。使用已有的小程序安装工具打开 AMR 即可。ZIP 中的 HTML 指南可以离线阅读。下面演示安装 1.9.1，要求设备已启用 ADB 并允许使用 miniapp_cli。
 
 ```sh
-adb push PenBench-1.8.2.amr /userdisk/PenBench-1.8.2.amr
-adb shell miniapp_cli install /userdisk/PenBench-1.8.2.amr
+adb push PenBench-1.9.1.amr /userdisk/PenBench-1.9.1.amr
+adb shell miniapp_cli install /userdisk/PenBench-1.9.1.amr
 ```
 
 1. 打开「极速跑分」，保持两个超频开关关闭，先测原频表现。
@@ -100,7 +129,7 @@ adb shell miniapp_cli install /userdisk/PenBench-1.8.2.amr
 
 ## 从源码构建
 
-[浏览本版源码](https://github.com/ZGH271050/Youdao-PenBench/tree/v1.8.2)
+[压测核心](native/stress.c) · [标准答案生成器](test/stress_vectors.py) · [故障注入测试](test/stress.c)
 
 - `native/` 包含测试内核、界面绘制、时钟守护及离线处理模块。
 - `ui/` 包含小程序入口、应用信息和图标。
@@ -114,16 +143,20 @@ python -m pip install Pillow pyelftools
 $env:PEN_VIDEO_PROBE = 'C:\dev\video_probe'
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Test
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Probe
+python test/stress_vectors.py
+python tools/bundle.py
 ```
 
 第一条构建命令生成 `out/PenBench.amr`，检查清单、资源哈希、QuickJS 字节码、ARM ABI、型号标识和频率档位。第二条生成模拟供电故障测试程序 `build/rail_mock`、独立测试程序 `build/probe` 和只读机型检测程序 `build/identity`，不会自动连接设备。将 identity 单独放到笔上运行可检查兼容性，不会执行调频。
 
-构建校验通过后运行 `python tools/bundle.py`，可生成带版本号的 AMR 和附离线选频指南的 ZIP。
+第三步用整数精确舍入独立复算两组浮点标准答案。第四步生成带版本号的 AMR、离线压测与选频图解，以及含两者的 ZIP。ARM 测试程序的 `--logic-only` 选项覆盖校验错误、暂停恢复和保护等逻辑，故障仅注入测试程序的私有数据。
 
 ## 发布文件校验
 
 | 文件 | SHA-256 |
 | --- | --- |
+| PenBench-1.9.1.amr | `780fa8103b03f82fc16c2ad6eee700fad075e7899cb06543cc573003065b9ac7` |
+| PenBench-1.9.1.zip | `decd9f23aedc6c396e35228a74986dba41338a0ced928179b9934b1a9ca3b1eb` |
 | PenBench-1.8.2.amr | `62eca1c3debc98e957901ed4a54d614a44e9b75801576b74258c7513698da404` |
 | PenBench-1.8.2.zip | `814486ee3fe410454a86869078d08fee0b2b938a18ff7d2cc4190b5ae9f38d75` |
 
