@@ -1,18 +1,8 @@
 #include <jsmodules/JSCModuleExtension.h>
 #include "screen.h"
+#include "thermal.h"
 #include <stdio.h>
 #include <string.h>
-// The confirmation page only reads these sensors. Protection is independent
-// and runs in pbclock against the unrounded kernel values.
-static int read_thermal(const char *path){
-    FILE *f=fopen(path,"r");
-    if(!f)return -1;
-    int raw=-1;
-    char trailing;
-    int ok=fscanf(f,"%d %c",&raw,&trailing)==1;
-    fclose(f);
-    return ok?raw:-1;
-}
 static Screen ui;
 static JSValue render(JSContext *ctx, JSValueConst self,int argc,JSValueConst *args){
     (void)self;
@@ -33,8 +23,8 @@ static JSValue render(JSContext *ctx, JSValueConst self,int argc,JSValueConst *a
         // Read on entry and on normal one-second ticks, including the tick
         // that unlocks confirmation. Skip the rapid anti-double-tap ticks.
         if(ui.view==FREQ_CONFIRM && (cmd || !ui.confirm_after)){
-            int soc=read_thermal("/sys/class/thermal/thermal_zone0/temp");
-            int bat=read_thermal("/sys/class/thermal/thermal_zone1/temp");
+            int soc=read_thermal(PB_SOC_TEMP);
+            int bat=read_thermal(PB_BAT_TEMP);
             changed|=confirm_temperatures(&ui,soc,bat);
         }
         int fast=ui.boost.busy || ui.confirm_after || (ui.view!=HOME && ui.text.data.state==JOB_WORK);
@@ -49,6 +39,7 @@ static JSValue render(JSContext *ctx, JSValueConst self,int argc,JSValueConst *a
     if(!cmd && ui.view==STRESS && ui.stress.state==ACTIVE && ui.stress.blocks)
         return JS_NewInt32(ctx,6);
     draw((Surface){(uint32_t*)data,W,H},&ui);
+    if(ui.view==STRESS && ui.stress.state==READY)return JS_NewInt32(ctx,8);
     return JS_NewInt32(ctx,ui.view==RUN?2:ui.view==STRESS && ui.stress.state==ACTIVE?4:0);
 }
 static int init_module(JSContext *ctx,JSModuleDef *m){

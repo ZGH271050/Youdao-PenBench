@@ -1,4 +1,5 @@
 #include "screen.h"
+#include "thermal.h"
 #include <stdio.h>
 #include <math.h>
 #include <string.h>
@@ -76,55 +77,104 @@ static void layout(Screen *u){
     u->top=y<62;
     if(x+w/2<W/2) u->left=x+w+8; else u->right=x-8;
 }
-static int screen_off(void){
-    FILE *f=fopen("/sys/class/backlight/backlight/actual_brightness","r");
-    if(!f) return 0;
-    int v=-1;
-    if(fscanf(f,"%d",&v)!=1) v=-1;
-    fclose(f);return v==0;
+static int stress_sensors(Stress *p){
+    int soc=read_thermal(PB_SOC_TEMP),bat=read_thermal(PB_BAT_TEMP);
+    p->temp=display_tenths(soc,100);
+    p->battery=display_tenths(bat,10);
+    if(p->temp>p->peak)p->peak=p->temp;
+    if(p->temp<0 || p->battery<0)return ST_NO_TEMP;
+    if(soc>=OC_SOC_C*1000)return ST_SOC;
+    if(bat>=OC_BAT_C*100)return ST_BATTERY;
+    if(read_thermal("/sys/class/backlight/backlight/actual_brightness")<=0 ||
+       read_thermal("/sys/class/backlight/backlight/bl_power")!=0)return ST_DARK;
+    return ST_OK;
 }
-static int check_stress(Stress *p){
-    p->temp=temperature();
-    if(p->temp>p->peak) p->peak=p->temp;
-    p->reason=p->temp<0?1:p->temp>=750?2:screen_off()?3:0;
-    if(p->reason) p->state=PAUSED;
-    return !p->reason;
+static void stress_halt(Screen *u,int state,int reason){
+    pen_close(&u->watch);
+    stress_release(&u->stress.load);
+    finish(&u->job);
+    u->stress.state=state;
+    u->stress.reason=reason;
+}
+static void stress_select(Screen *u,int mode){
+    stress_halt(u,READY,ST_OK);
+    u->stress=(Stress){.mode=mode,.initial=-1,.peak=-1};
+    stress_sensors(&u->stress);
+    u->view=STRESS;
+}
+static void stress_start(Screen *u){
+    Stress *p=&u->stress;
+    if(p->state==DONE)stress_select(u,p->mode);
+    int reason=stress_sensors(p);
+    if(!reason && pen_start(&u->watch))reason=ST_PEN;
+    if(!reason && !(p->mode==ST_MIXED?stress_prepare(&p->load):prepare(&u->job,SIMD_FP)))reason=ST_ALLOC;
+    if(reason){stress_halt(u,PAUSED,reason);return;}
+    if(!p->elapsed)p->initial=p->peak=p->temp;
+    p->reason=ST_OK;
+    p->state=ACTIVE;
+}
+static void meter_add(StressMeter *m,double work,uint64_t elapsed){
+    m->work+=work;m->acc+=work;
+    m->elapsed+=elapsed;m->window+=elapsed;
+}
+static void meter_point(StressMeter *m,int n){
+    m->rate=m->window?m->acc*1e9/m->window:0;
+    m->acc=0;m->window=0;
+    if(m->rate>m->high)m->high=m->rate;
+    if(n==60){
+        memmove(m->history,m->history+1,59*sizeof(double));
+        n--;
+    }
+    m->history[n]=m->rate;
+}
+static void stress_point(Stress *p){
+    // Both graphs cover exactly the same four slices. Their denominators
+    // are the sums of their own phase times, never a fixed fraction of wall time.
+    if(p->mode==ST_MIXED)meter_point(&p->memory,p->points);
+    meter_point(&p->fp,p->points);
+    if(p->points<60)p->points++;
+    p->blocks=0;
 }
 static void load_slice(Screen *u){
     Stress *p=&u->stress;
-    if(p->state!=ACTIVE || !check_stress(p)){pen_close(&u->watch);return;}
-    uint64_t start=now_ns();
-    double value=0;
-    for(int i=0;i<5;i++){
-        if(pen_hit(&u->watch,0)){
-            p->state=PAUSED;p->reason=5;pen_close(&u->watch);return;
+    if(p->state!=ACTIVE)return;
+    int reason=stress_sensors(p);
+    if(reason){stress_halt(u,PAUSED,reason);return;}
+    uint64_t start=now_ns(),end=start;
+    uint64_t memory_ns=0,fp_ns=0,first_round=p->rounds;
+    double classic_work=0;
+    do{
+        if(pen_hit(&u->watch,0)){reason=ST_PEN;break;}
+        if(p->mode==ST_MIXED){
+            reason=stress_round(&p->load,(unsigned)p->rounds);
+            if(reason)break;
+            p->rounds++;
+            memory_ns+=p->load.memory_ns;
+            fp_ns+=p->load.fp_ns;
+        }else{
+            uint64_t a=now_ns();
+            double rate=measure(&u->job,27);
+            classic_work+=rate*((now_ns()-a)/1e9);
         }
-        value+=measure(&u->job,27)*.2;
+        end=now_ns();
+    }while(end-start<135000000ull);
+    if(end>start){
+        p->elapsed+=end-start;
+        if(p->mode==ST_MIXED){
+            double completed=(double)(p->rounds-first_round);
+            meter_add(&p->memory,completed*ST_BYTES/1e9,memory_ns);
+            meter_add(&p->fp,completed*ST_FP_OPS/1e9,fp_ns);
+        }else meter_add(&p->fp,classic_work,end-start);
+        if(++p->blocks==4)stress_point(p);
     }
-    uint64_t dt=now_ns()-start;
-    p->elapsed+=dt;
-    p->work+=value*(dt/1e9);
-    p->acc+=value;
-    if(++p->blocks==4){
-        p->rate=p->acc/4;
-        p->blocks=0;p->acc=0;
-        if(p->rate>p->high) p->high=p->rate;
-        if(p->points==60){
-            memmove(p->history,p->history+1,59*sizeof(double));
-            p->points--;
-        }
-        p->history[p->points++]=p->rate;
-    }
-    if(p->blocks==0 && !check_stress(p))pen_close(&u->watch);
+    if(!reason && !p->blocks)reason=stress_sensors(p);
+    if(reason)stress_halt(u,reason==ST_DATA || reason==ST_FLOAT?DONE:PAUSED,reason);
 }
 void stop(Screen *u){
     u->confirm_after=0;u->confirm_target=0;u->edit=u->edit_mv=u->draft_mv=0;
-    pen_close(&u->watch);
-    finish(&u->job);
+    if(u->view==STRESS && u->stress.state==ACTIVE)stress_halt(u,PAUSED,ST_HIDE);
+    else{pen_close(&u->watch);finish(&u->job);stress_release(&u->stress.load);}
     if(u->view==TEXT_TEST)text_stop(&u->text);
-    if(u->view==STRESS && u->stress.state==ACTIVE){
-        u->stress.state=PAUSED; u->stress.reason=4;
-    }
     if(u->view==STRESS && u->stress.state==PAUSED) return;
     u->view=HOME;
 }
@@ -156,7 +206,11 @@ static void begin(Screen *u,int mask){
     u->idx=first(mask); u->round=-1; u->start=now_ns();
 }
 void step(Screen *u){
-    if(u->view==STRESS){load_slice(u);return;}
+    if(u->view==STRESS){
+        if(u->stress.state==READY)stress_sensors(&u->stress);
+        else load_slice(u);
+        return;
+    }
     if(u->view!=RUN) return;
     if(pen_hit(&u->watch,0)){stop(u);u->notice=7;return;}
     int t=temperature();
@@ -353,11 +407,6 @@ int confirm_tick(Screen *u){
     u->confirm_after=0;
     return 1;
 }
-// The S6 Pro reports the SoC in millidegrees and the battery in centidegrees.
-// Truncate towards zero so a sample just below a stop never displays as at it.
-static int display_tenths(int raw,int units_per_tenth){
-    return raw<0 || raw>=2000*units_per_tenth?-1:raw/units_per_tenth;
-}
 int confirm_temperatures(Screen *u,int soc_raw,int battery_raw){
     if(u->view!=FREQ_CONFIRM)return 0;
     int soc=display_tenths(soc_raw,100),bat=display_tenths(battery_raw,10);
@@ -376,21 +425,26 @@ int tap(Screen *u,int x,int y){
     }
     if(u->view==STRESS){
         Stress *p=&u->stress;
+        if(p->state==READY && y>=40 && y<113){
+            if(x>=8 && x<277)p->mode=ST_MIXED;
+            if(x>=283 && x<552)p->mode=ST_CLASSIC;
+        }else if(p->mode==ST_MIXED && y>=40 && y<113 && x>=8 && x<552){
+            if(p->focus)p->focus=BOTH_CHARTS;
+            else if(x<277)p->focus=MEMORY_CHART;
+            else if(x>=283)p->focus=FLOAT_CHART;
+        }
         if(y>=39) return 0;
         if(x<48){
             p->state=DONE;stop(u);
+        }else if(x>=450 && p->state==DONE){
+            stress_select(u,p->mode);
         }else if(x>=450 && p->state!=READY && p->state!=DONE){
-            p->state=DONE;p->reason=0;pen_close(&u->watch);finish(&u->job);
+            if(p->state==ACTIVE)stress_sensors(p);
+            stress_halt(u,DONE,ST_OK);
         }else if(x>=320 && x<450){
             if(p->state==ACTIVE){
-                p->state=PAUSED;p->reason=0;pen_close(&u->watch);check_stress(p);
-            }else{
-                if(p->state==DONE) *p=(Stress){0};
-                if(check_stress(p) && prepare(&u->job,SIMD_FP)){
-                    if(pen_start(&u->watch)){p->state=PAUSED;p->reason=5;}
-                    else p->state=ACTIVE;
-                }
-            }
+                stress_halt(u,PAUSED,stress_sensors(p));
+            }else stress_start(u);
         }
         return 0;
     }
@@ -461,9 +515,7 @@ int tap(Screen *u,int x,int y){
             }else{
                 text_refresh(&u->text);
                 if(u->text.data.state==JOB_WORK){u->notice=6;return 0;}
-                u->stress=(Stress){.temp=temperature()};
-                u->stress.peak=u->stress.temp;
-                u->view=STRESS;
+                stress_select(u,ST_MIXED);
             }
         }
     }else if(u->view==REPORT){
@@ -922,48 +974,139 @@ static void detail(Surface s,Screen *u){
         center(s,x+(2*j+1)*span/10,span<280?128+(j%2)*23:142,span<320?12:16,v->sample[j]==v->best?LIME:WHITE,val);
     }
 }
+static void stress_option(Surface s,int x,int active,const char *name,const char *detail){
+    box(s,x,40,269,73,10,active?0x193d3c:SURFACE);
+    dot(s,x+23,62,9,active?MINT:0x52677b);
+    dot(s,x+23,62,active?4:6,active?INK:SURFACE);
+    text(s,x+42,62,18,active?MINT:WHITE,name);
+    if(active)right(s,x+253,62,14,MINT,"已选");
+    text(s,x+15,91,14,active?0xc4e7df:PALE,detail);
+}
+static void stress_info(Surface s,Screen *u,const char *msg,uint32_t color){
+    int span=u->right-u->left;
+    int size=width(16,msg)<=span-8?16:width(14,msg)<=span-4?14:12;
+    int split=u->stress.mode==ST_MIXED && u->stress.state!=READY;
+    center(s,(u->left+u->right)/2,split?153:142,size,color,msg);
+}
+static double meter_now(const StressMeter *m){
+    return m->rate?m->rate:m->window?m->acc*1e9/m->window:0;
+}
+// Curves share sample indices, not units. Use the visible range and at least
+// 20% of its maximum so that tiny measurement noise does not fill the graph.
+static void stress_curve(Surface s,const StressMeter *m,int n,int x,int y,int w,int h,uint32_t hue,int large){
+    double hi=0,lo=0;
+    for(int j=0;j<n;j++){
+        double v=m->history[j];
+        if(v>hi)hi=v;
+        if(!j || v<lo)lo=v;
+    }
+    lo=fmin(hi*.80,lo*.97);
+    hi*=1.04;
+    for(int k=0;k<3;k++)box(s,x,y+k*h/2,w+1,1,0,k==2?0x3b5268:0x26384b);
+    if(!n || hi<=lo)return;
+    if(large){
+        char b[32];
+        snprintf(b,sizeof b,"%.2f",hi);right(s,x-8,y+2,12,PALE,b);
+        snprintf(b,sizeof b,"%.2f",lo);right(s,x-8,y+h-2,12,PALE,b);
+    }
+    float prevx=0,prevy=0;
+    for(int j=0;j<n;j++){
+        float px=x+j*(w/59.f),py=y+h*(1-(m->history[j]-lo)/(hi-lo));
+        if(j)line(s,prevx,prevy,px,py,large?2.2f:1.8f,hue);
+        prevx=px;prevy=py;
+    }
+    dot(s,prevx,prevy,large?3.2f:2.5f,hue);
+}
+static void stress_card(Surface s,const StressMeter *m,int n,int x,int w,
+                        const char *label,uint32_t hue,int large){
+    box(s,x,40,w,73,10,SURFACE);
+    text(s,x+12,54,14,SOFT,label);
+    double current=meter_now(m);
+    char b[64];
+    if(current)snprintf(b,sizeof b,"%.2f",current);else strcpy(b,"--");
+    text(s,x+11,large?84:77,26,hue,b);
+    if(m->elapsed){
+        snprintf(b,sizeof b,"平均  %.2f",m->work*1e9/m->elapsed);
+        text(s,x+(large?100:12),large?72:101,14,PALE,b);
+        snprintf(b,sizeof b,"峰值  %.2f",m->high?m->high:current);
+        if(large)text(s,x+100,95,14,PALE,b);
+        else right(s,x+w-13,101,14,PALE,b);
+    }
+    if(large)stress_curve(s,m,n,x+233,51,w-249,50,hue,1);
+    else stress_curve(s,m,n,x+110,51,w-125,35,hue,0);
+}
+static void stress_temps(Surface s,const Screen *u){
+    const Stress *p=&u->stress;
+    const char *names[]={"芯片","温升","最高","电池"};
+    int values[]={p->temp,p->temp-p->initial,p->peak,p->battery};
+    uint32_t colors[]={p->reason==ST_SOC?BAD:WHITE,GOLD,SOFT,p->reason==ST_BATTERY?BAD:SOFT};
+    int span=u->right-u->left;
+    char b[4][48];
+    int mixed=p->mode==ST_MIXED;
+    int font=16;
+    for(int i=0;i<4;i++){
+        int valid=i==1?p->temp>=0 && p->initial>=0:values[i]>=0;
+        if(valid)snprintf(b[i],sizeof b[i],i==1?"%s %+.1f°C":"%s %.1f°C",names[i],values[i]/10.);
+        else snprintf(b[i],sizeof b[i],"%s --",names[i]);
+        if(mixed)while(font>12 && width(font,b[i])>span/4-3)font-=2;
+    }
+    if(mixed){
+        for(int i=0;i<4;i++)center(s,u->left+(2*i+1)*span/8,129,font,colors[i],b[i]);
+    }else{
+        box(s,264,40,287,73,10,SURFACE);
+        for(int i=0;i<4;i++){
+            int y=i<2?60:92;
+            if(i&1)right(s,538,y,font,colors[i],b[i]);
+            else text(s,277,y,font,colors[i],b[i]);
+        }
+    }
+}
 static void stress_page(Surface s,Screen *u){
     Stress *p=&u->stress;
-    char b[96];
+    int mixed=p->mode==ST_MIXED,failed=p->reason==ST_DATA || p->reason==ST_FLOAT;
+    char b[128];
     back(s);
-    text(s,45,18,18,WHITE,"CPU 压测");
+    text(s,45,18,18,WHITE,p->state==READY?"CPU 压测":mixed?"强化混合":"经典浮点");
     const char *state[]={"待开始","运行中","已暂停","已结束"};
     const char *action[]={"开始压测","暂停","继续","重新开始"};
-    text(s,142,18,14,p->state==ACTIVE?LIME:GOLD,state[p->state]);
+    uint32_t fg=failed?BAD:p->state==ACTIVE?LIME:p->state==READY?MUTED:GOLD;
+    dot(s,137,18,3,fg);
+    text(s,147,18,14,fg,failed?"出错":state[p->state]);
     unsigned t=(unsigned)(p->elapsed/1000000000);
     snprintf(b,sizeof b,"%02u:%02u:%02u",t/3600,t/60%60,t%60);
-    text(s,215,18,16,WHITE,b);
+    right(s,302,18,16,WHITE,b);
     button(s,321,3,124,33,action[p->state],1);
-    button(s,451,3,100,33,"结束",p->state==READY || p->state==DONE?3:0);
-    box(s,8,40,250,73,10,SURFACE);
-    box(s,264,40,287,73,10,SURFACE);
-    text(s,19,56,14,PALE,"NEON   /   GFLOPS");
-    double current=p->points?p->rate:p->blocks?p->acc/p->blocks:0;
-    if(current) snprintf(b,sizeof b,"%.2f",current); else strcpy(b,"--");
-    text(s,18,84,26,MINT,b);
-    for(int j=0;j<60;j++){
-        int x=93+j*2;
-        double v=p->history[j];
-        int h=p->high?(int)(v*32/p->high):0;
-        if(h>0) box(s,x,100-h,2,h,0,0x49cfb2);
-        else box(s,x,99,2,1,0,0x49647a);
+    button(s,451,3,100,33,p->state==DONE?"选模式":"结束",p->state==READY?3:p->state==DONE?2:0);
+    if(p->state==READY){
+        stress_option(s,8,mixed,"强化混合","内存校验和浮点运算，双曲线");
+        stress_option(s,283,!mixed,"经典浮点","沿用旧版 NEON 浮点负载");
+        if(p->temp<0 || p->battery<0)stress_info(s,u,"测温异常，暂不可开始",BAD);
+        else{
+            int cx=(u->left+u->right)/2;
+            snprintf(b,sizeof b,"芯片 %.1f°C    电池 %.1f°C",p->temp/10.,p->battery/10.);
+            center(s,cx,130,16,p->temp>=10*OC_SOC_C || p->battery>=10*OC_BAT_C?BAD:WHITE,b);
+            snprintf(b,sizeof b,"自动暂停   芯片 %d°C   电池 %d°C",OC_SOC_C,OC_BAT_C);
+            center(s,cx,153,14,GOLD,b);
+        }
+        return;
     }
-    if(p->temp>=0) snprintf(b,sizeof b,"芯片  %.1f°C",p->temp/10.);
-    else strcpy(b,"温度不可用");
-    text(s,277,60,16,WHITE,b);
-    if(p->peak>=0){
-        snprintf(b,sizeof b,"最高  %.1f°C",p->peak/10.);
-        right(s,538,60,16,GOLD,b);
-    }
-    if(p->elapsed){
-        snprintf(b,sizeof b,"平均  %.2f",p->work/(p->elapsed/1e9));
-        text(s,277,91,16,WHITE,b);
-        snprintf(b,sizeof b,"峰值  %.2f",p->high?p->high:current);
-        right(s,538,91,16,MINT,b);
-    }else text(s,277,91,14,MUTED,"单核持续浮点运算");
-    const char *msg[]={"连续运行   /   75°C 自动暂停","无法读取温度，已暂停","达到 75°C，已暂停","熄屏暂停","后台暂停","扫词优先，已暂停"};
-    const char *label=p->reason?msg[p->reason]:p->state==PAUSED?"已暂停，点继续恢复":p->state==DONE?"压测已结束":msg[0];
-    center(s,(u->left+u->right)/2,142,14,p->reason?GOLD:PALE,label);
+    if(mixed){
+        if(p->focus!=FLOAT_CHART)
+            stress_card(s,&p->memory,p->points,8,p->focus?544:269,"校验 GB/s",MINT,p->focus);
+        if(p->focus!=MEMORY_CHART)
+            stress_card(s,&p->fp,p->points,p->focus?8:283,p->focus?544:269,"浮点 GFLOPS",BLUE,p->focus);
+    }else stress_card(s,&p->fp,p->points,8,250,"浮点 GFLOPS",MINT,0);
+    stress_temps(s,u);
+    static const char *msg[]={"","测温异常，已暂停","芯片达到 75°C，已暂停","熄屏暂停",
+        "后台暂停","扫词优先，已暂停","电池达到 45°C，已暂停","内存不足，已暂停",
+        "整数或内存校验失败，已停止","浮点校验失败，已停止"};
+    _Static_assert(sizeof msg/sizeof *msg==ST_FLOAT+1,"stress reasons");
+    if(p->reason)stress_info(s,u,msg[p->reason],failed?BAD:GOLD);
+    else if(mixed && p->rounds){
+        snprintf(b,sizeof b,"已校验 %.2f GB   ·   0 错误   ·   %s",p->memory.work,p->focus?"点图返回":"点图放大");
+        stress_info(s,u,b,MINT);
+    }else if(mixed)stress_info(s,u,p->state==ACTIVE?"正在校验":"未完成一轮校验",PALE);
+    else stress_info(s,u,"只测浮点吞吐量，不校验结果",PALE);
 }
 void draw(Surface s,Screen *u){
     box(s,0,0,W,H,0,BG);

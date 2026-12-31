@@ -5,12 +5,19 @@
 #include "textwork.h"
 #include "penkey.h"
 #include "video.h"
+#include "stress.h"
 enum { HOME, RUN, REPORT, DETAIL, STRESS, TOOLS, TEXT_TEST, VIDEO_SETUP, FREQ_PICK, VOLT_PICK, FREQ_CONFIRM };
 enum { READY, ACTIVE, PAUSED, DONE };
+enum { BOTH_CHARTS, MEMORY_CHART, FLOAT_CHART };
 typedef struct {
-    int state,reason,temp,peak,blocks,points;
-    uint64_t elapsed;
+    uint64_t elapsed,window;
     double acc,work,rate,high,history[60];
+} StressMeter;
+typedef struct {
+    int state,mode,reason,temp,battery,initial,peak,blocks,points,focus;
+    uint64_t elapsed,rounds;
+    StressLoad load;
+    StressMeter memory,fp;
 } Stress;
 typedef struct {
     unsigned signature,mask,ms;

@@ -39,7 +39,7 @@ try {
         Confirm-ProcessSuccess 'simulated regulator'
         & $cc @flags test/identity.c -o build/identity
         Confirm-ProcessSuccess 'read-only identity check'
-        & $cc @flags test/probe.c test/state.c test/clock.c -ffunction-sections '-Wl,--gc-sections' -lm -o build/probe
+        & $cc @flags test/probe.c test/state.c test/clock.c test/stress.c -ffunction-sections '-Wl,--gc-sections' -lm -o build/probe
         Confirm-ProcessSuccess 'probe'
         return
     }
@@ -53,7 +53,7 @@ try {
     Confirm-ProcessSuccess 'clock helper'
     & $cc @flags -Wno-unused-function native/pbtext.c -ldl -o ui/assets/pbtext
     Confirm-ProcessSuccess 'offline helper'
-    & $cc @flags -isystem "$tpl\jsapi\iot-miniapp-sdk\include" -shared -fPIC -fvisibility=hidden native/bench.c native/draw.c native/screen.c native/bridge.c native/boost.c native/textwork.c native/video.c -ldl -lm -o ui/libs/libjsapi_penbench.so
+    & $cc @flags -isystem "$tpl\jsapi\iot-miniapp-sdk\include" -shared -fPIC -fvisibility=hidden native/bench.c native/stress.c native/draw.c native/screen.c native/bridge.c native/boost.c native/textwork.c native/video.c -ldl -lm -o ui/libs/libjsapi_penbench.so
     Confirm-ProcessSuccess 'QuickJS module'
     & node.exe tools/package.cjs "$tpl\aiot-vue-cli"
     Confirm-ProcessSuccess 'package'
