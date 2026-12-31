@@ -33,7 +33,7 @@ static void reset(void){
 }
 int main(void){
     int tests=0;
-    for(prefer_old=0;prefer_old<=1;prefer_old++)for(int mv=910;mv<=950;mv+=10){
+    for(prefer_old=0;prefer_old<=1;prefer_old++)for(int mv=910;mv<=LAST_MV;mv+=10){
         expected=mv*1000;
         reset();assert(acquire_rail(mv) && taken_rail(mv) && writes==4);
         stock=0;assert(!release_rail(mv) && writes==4 && taken_rail(mv));
@@ -64,6 +64,6 @@ int main(void){
     for(int mv=0;mv<1600;mv++)if(!valid_mv(mv) || mv==DEFAULT_MV){
         assert(!acquire_rail(mv) && !release_rail(mv) && !writes);
     }
-    printf("OK: %d simulated rail faults, both selection policies, all five raised voltages, stock-first rollback, rejected invalid/foreign states\n",tests);
+    printf("OK: %d simulated rail faults, both selection policies, all ten raised voltages, stock-first rollback, rejected invalid/foreign states\n",tests);
     return 0;
 }

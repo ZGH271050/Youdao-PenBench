@@ -9,10 +9,11 @@ static int simulated(void){return temp;}
 #define temperature simulated
 #include "../native/screen.c"
 #undef temperature
-static int pref=DEFAULT_MHZ,saved_mv=DEFAULT_MV,requests;
+static int pref=DEFAULT_MHZ,saved_mv=DEFAULT_MV,requests,next_refresh_mode=-1;
 int boost_preference(int *mv){*mv=saved_mv;return pref;}
-int boost_save(int mhz,int mv){assert(full_rate(mhz) && valid_mv(mv));pref=mhz;saved_mv=mv;return 1;}
+int boost_save(int mhz,int mv){assert(confirm_pair(mhz,mv));pref=mhz;saved_mv=mv;return 1;}
 void boost_refresh(Boost *b){
+    if(next_refresh_mode>=0){b->mode=next_refresh_mode;next_refresh_mode=-1;}
     if(b->mode!=M_MANUAL)b->mhz=STOCK_MHZ;
     else if(!full_rate(b->mhz))b->mhz=DEFAULT_MHZ;
     if(b->mode!=M_MANUAL || !b->mv)b->mv=DEFAULT_MV;
@@ -104,9 +105,56 @@ static void scan_checks(void){
     puts("OK: contact and LED wait, cutoff, busy tail, repeated scans, cooldown, video modes, quick cancel, priority over stress and runs, overlay");
 }
 static void select_rate(Screen *u,int i){
-    assert(u->view==FREQ_PICK && i>=0 && i<RATE_COUNT);
-    int x=CHIP_X+i%COLS*CHIP_DX+CHIP_W/2,y=CHIP_Y+i/COLS*CHIP_DY+CHIP_H/2;
-    tap(u,x,y+(u->top?55:0));assert(u->edit==full_rates[i].mhz);
+    assert(u->view==FREQ_PICK && i>=-1 && i<RATE_COUNT);
+    int col=(i+1)%COLS,row=(i+1)/COLS,prev=u->edit_mv;
+    int x=CHIP_X+col*CHIP_DX+CHIP_W/2,y=CHIP_Y+row*CHIP_DY+CHIP_H/2;
+    tap(u,x,y+(u->top?55:0));assert(u->edit==(i<0?STOCK_MHZ:full_rates[i].mhz));
+    assert(u->edit_mv==prev);
+}
+static void select_volt(Screen *u,int mv){
+    assert(u->view==VOLT_PICK && valid_mv(mv));
+    Tile t=volt_tile((mv-DEFAULT_MV)/MV_STEP);
+    tap(u,t.x+t.w/2,t.y+t.h/2+55*u->top);
+}
+static void grid_checks(void){
+    // Compare each pixel with independent rectangles, including all empty gaps.
+    for(int y=0;y<H;y++)for(int x=0;x<W;x++){
+        int want=-1,volts=0;
+        if(10<=x && x<95 && 40<=y && y<114)volts=900;
+        for(int i=0;i<10;i++){
+            int x0=10+109*(i%5),y0=40+39*(i/5),v0=101+91*(i%5);
+            if(y0<=y && y<y0+35){
+                if(x0<=x && x<x0+104)want=i;
+                if(v0<=x && x<v0+85)volts=910+10*i;
+            }
+        }
+        assert(chip_at(x,y)==want && volt_at(x,y)==volts);
+    }
+    puts("OK: all 95200 hit positions on each picker including gaps, two rows and full-height stock tile");
+}
+static void stock_checks(void){
+    int spans[][2]={{8,552},{180,552},{244,552},{8,380},{8,316}};
+    for(int up=0;up<2;up++)for(int j=0;j<5;j++)for(int mode=M_OFF;mode<=M_SCAN;mode++){
+        Screen u={.left=spans[j][0],.right=spans[j][1],.top=up,.selection=ALL,.choice=1600,.choice_mv=1000,
+            .boost={.mode=mode,.mhz=1600,.mv=1000}};
+        int n=requests,y=up?26:141;
+        HomeRow r=home_row(&u);
+        boost_refresh(&u.boost);
+        tap(&u,r.choose+4,y);select_rate(&u,-1);
+        tap(&u,volt_left(&u)+10,y);
+        assert(u.view==FREQ_PICK && u.edit==1000 && requests==n && u.boost.mode==mode);
+        tap(&u,21,17+55*up);
+        assert(u.view==HOME && requests==n && u.boost.mode==mode);
+        tap(&u,r.choose+4,y);select_rate(&u,-1);tap(&u,u.right-5,y);
+        assert(requests==n+(mode!=M_OFF) && u.boost.mode==M_OFF && u.view==HOME);
+        assert(u.boost.mhz==1000 && u.boost.mv==900 && u.choice==1600 && u.choice_mv==1000);
+        // Display still shows Off. The worker changes mode during the
+        // subsequent tap's status refresh, before a stop can be submitted.
+        tap(&u,r.choose+4,y);select_rate(&u,-1);next_refresh_mode=M_SCAN;
+        tap(&u,u.right-5,y);
+        assert(u.view==HOME && u.notice==9 && u.boost.mode==M_SCAN && requests==n+(mode!=M_OFF));
+    }
+    puts("OK: stock tile only stops the selected mode, cannot launch, handles stale mode, preserves saved target");
 }
 static void rate_checks(void){
     int spans[][2]={{8,552},{180,552},{244,552},{8,380},{8,316}};
@@ -117,14 +165,19 @@ static void rate_checks(void){
         boost_refresh(&u.boost);
         int init=requests;
         tap(&u,open,y);assert(u.view==FREQ_PICK && u.edit==1200);
-        select_rate(&u,15);
+        select_rate(&u,RATE_COUNT-1);
         tap(&u,200,back);assert(u.edit==1200);
         tap(&u,CHIP_X+CHIP_W,CHIP_Y+4+55*up);assert(u.edit==1200);
-        select_rate(&u,15);tap(&u,21,back);assert(u.view==HOME && u.choice==1200 && requests==init);
+        select_rate(&u,RATE_COUNT-1);tap(&u,21,back);assert(u.view==HOME && u.choice==1200 && requests==init);
         for(int i=0;i<RATE_COUNT;i++){
             int mhz=full_rates[i].mhz;
             int n=requests;
-            tap(&u,open,y);select_rate(&u,i);tap(&u,x,y);
+            tap(&u,open,y);select_rate(&u,i);
+            if(mhz==1600){
+                tap(&u,volt_left(&u)+10,y);assert(u.view==VOLT_PICK && u.draft_mv==900);
+                select_volt(&u,1000);tap(&u,x,y);
+            }
+            tap(&u,x,y);
             assert(u.view==HOME && u.choice==mhz && pref==mhz && u.boost.mhz==1000 && n==requests);
             tap(&u,sw,y);
             if(mhz>1200){
@@ -145,16 +198,20 @@ static void rate_checks(void){
                 u.confirm_after=1;assert(confirm_tick(&u));tap(&u,x,y);
             }
             assert(u.boost.mode==M_MANUAL && u.boost.mhz==mhz);
-            tap(&u,open,y);select_rate(&u,i==15?8:15);tap(&u,x,y);
+            tap(&u,open,y);select_rate(&u,mhz==1500?3:6);tap(&u,x,y);
             assert(u.view==FREQ_CONFIRM && u.boost.mhz==mhz);
             tap(&u,21,back);assert(u.view==FREQ_PICK && u.boost.mhz==mhz && pref==mhz);
             tap(&u,x,y);assert(u.view==FREQ_CONFIRM);u.confirm_after=1;assert(confirm_tick(&u));
-            tap(&u,x,y);assert(u.boost.mhz==(i==15?1325:1500) && u.view==HOME);
-            tap(&u,open,y);select_rate(&u,0);tap(&u,x,y);
-            assert(u.boost.mhz==1050 && u.choice==1050 && u.view==HOME);
+            tap(&u,x,y);assert(u.boost.mhz==(mhz==1500?1350:1500) && u.view==HOME);
+            tap(&u,open,y);select_rate(&u,0);
+            if(mhz==1600){
+                assert(u.edit_mv==1000);
+                tap(&u,volt_left(&u)+10,y);select_volt(&u,900);tap(&u,x,y);
+            }
+            tap(&u,x,y);assert(u.boost.mhz==1100 && u.choice==1100 && u.view==HOME);
             tap(&u,sw,y);assert(u.boost.mode==M_OFF);
         }
-        tap(&u,open,y);select_rate(&u,15);tap(&u,x,y);tap(&u,sw,y);
+        tap(&u,open,y);select_rate(&u,7);tap(&u,x,y);tap(&u,sw,y);
         assert(u.view==FREQ_CONFIRM);
         u.boost.mode=M_SCAN;u.confirm_after=1;assert(confirm_tick(&u));
         int n=requests;tap(&u,x,y);
@@ -165,24 +222,33 @@ static void rate_checks(void){
         tap(&u,x,y);assert(u.view==HOME && u.boost.mode==M_OFF && u.notice==6);
     }
     pref=DEFAULT_MHZ;
-    puts("OK: 16 rates x 10 layouts, no writes on selection, save, cancel, app hide, double tap, explicit re-confirm, live switch, stale mode and text interlock");
+    puts("OK: 9 rates x 10 layouts, no writes on selection, save, cancel, app hide, double tap, explicit re-confirm, live switch, stale mode and text interlock");
 }
 static void voltage_checks(void){
     int spans[][2]={{8,552},{180,552},{244,552},{8,380},{8,316}};
-    for(int up=0;up<2;up++)for(int j=0;j<5;j++)for(int i=0;i<16;i++)for(int k=0;k<6;k++){
+    int accepted=0,warnings=0;
+    for(int up=0;up<2;up++)for(int j=0;j<5;j++)for(int i=0;i<RATE_COUNT;i++)for(int k=0;k<MV_COUNT;k++){
         int mv=900+10*k,mhz=full_rates[i].mhz;
         Screen u={.top=up,.left=spans[j][0],.right=spans[j][1],.selection=ALL,.choice=1200,.choice_mv=900};
         HomeRow r=home_row(&u);int y=up?26:141,open=r.choose+r.choose_w/2,sw=r.full+12;
-        int vx=volt_left(&u)+10,x=u.right-25,vy=VOLT_Y+23+55*up,cx=VOLT_X+k*VOLT_DX+30;
+        int vx=volt_left(&u)+10,x=u.right-25,vy=VOLT_Y+23+55*up;
         int n=requests;
         boost_refresh(&u.boost);
         tap(&u,open,y);select_rate(&u,i);
         tap(&u,vx,y);assert(u.view==VOLT_PICK && u.draft_mv==900);
-        tap(&u,cx,vy);assert(u.draft_mv==mv && u.edit_mv==900);
+        assert(restart_warning(mhz,mv)==((mhz==1600 && mv<=950) || (mhz==1400 && mv==900)));
+        accepted++;
+        select_volt(&u,mv);assert(u.draft_mv==mv && u.edit_mv==900);
         tap(&u,VOLT_X+VOLT_W,vy);assert(u.draft_mv==mv);
         tap(&u,u.left+15,y);assert(u.view==FREQ_PICK && u.edit_mv==900);
-        tap(&u,vx,y);tap(&u,cx,vy);tap(&u,x,y);
+        tap(&u,vx,y);select_volt(&u,mv);tap(&u,x,y);
         assert(u.view==FREQ_PICK && u.edit_mv==mv && u.edit==mhz && u.choice_mv==900);
+        if(mhz==1600 && mv<=950){
+            select_rate(&u,6);select_rate(&u,i);
+            assert(u.edit==1600 && u.edit_mv==mv && strstr(pair_hint(&u,0),"曾重启"));
+            assert((strstr(pair_hint(&u,0),"0.950 V")!=NULL)==(mv<950));
+            warnings++;
+        }
         tap(&u,x,y);assert(u.view==HOME && u.choice_mv==mv && u.choice==mhz);
         assert(requests==n && u.boost.mhz==1000 && u.boost.mv==900);
         tap(&u,sw,y);
@@ -197,8 +263,8 @@ static void voltage_checks(void){
         assert(requests==n+1 && u.boost.mhz==mhz && u.boost.mv==mv);
         stop(&u);assert(u.boost.mhz==mhz && u.boost.mv==mv && !u.confirm_target);
         // Voltage-only handoff at the same MHz, including an interrupted confirmation.
-        int next=mv==950?910:950;
-        tap(&u,open,y);tap(&u,vx,y);tap(&u,VOLT_X+(next-900)/10*VOLT_DX+30,vy);
+        int next=mv==1000?960:1000;
+        tap(&u,open,y);tap(&u,vx,y);select_volt(&u,next);
         tap(&u,x,y);tap(&u,x,y);
         assert(u.view==FREQ_CONFIRM && u.prev_mv==mv && u.prev_mhz==mhz && u.edit_mv==next);
         tap(&u,u.left+10,y);assert(u.view==FREQ_PICK && u.boost.mv==mv);
@@ -211,12 +277,15 @@ static void voltage_checks(void){
         tap(&u,open,y);tap(&u,216,up?72:17);tap(&u,x,y);
         assert(u.choice==1200 && u.choice_mv==900 && u.boost.mode==M_OFF && requests==n+4);
     }
-    puts("OK: 96 pairs x 10 layouts, draft/cancel, voltage-only handoff, stale confirmation, hide, defaults and stock scan");
+    assert(accepted==990 && warnings==60);
+    puts("OK: 99 pairs x 10 layouts, all 990 selectable, 60 warning-only cases at 1600 MHz, draft/cancel, voltage-only handoff, stale confirmation, hide, defaults and stock scan");
 }
 void clock_checks(void);
 
 void state_checks(void){
     clock_checks();
+    grid_checks();
+    stock_checks();
     voltage_checks();
     scan_checks();
     rate_checks();

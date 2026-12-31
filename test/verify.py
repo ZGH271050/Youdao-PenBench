@@ -32,12 +32,13 @@ with zipfile.ZipFile(path) as z:
             assert marker in data, (filename,marker)
         assert data==(root/'ui'/filename).read_bytes()
         if filename=='assets/pbclock' or filename.endswith('.so'):
-            for mhz in [1050,1100,1150,1200,*range(1225,1501,25)]:
+            for mhz in [1100,1200,*range(1300,1601,50)]:
                 action=('confirmed-'+str(mhz) if mhz>1200 else 'enable' if mhz==1200 else 'full-'+str(mhz))
                 assert action.encode()+b'\0' in data, (filename,action)
-            for mhz in (1025,1075,1125,1175):
-                assert ('full-'+str(mhz)).encode()+b'\0' not in data
-            assert b'confirmed-1525' not in data and b'full-1400' not in data
+            for mhz in range(1000,1651,25):
+                if mhz!=1100:assert ('full-'+str(mhz)).encode()+b'\0' not in data
+                if mhz not in range(1300,1601,50):assert ('confirmed-'+str(mhz)).encode()+b'\0' not in data
+            assert b'\x01\x81\x80\x07' in data and b'\x01\x81\x7c\x07' in data
             assert b'confirmed-%d-%dmV' in data
             assert b'simulated boosts' not in data and b'MOCK_CLOCK' not in data
         if filename=='assets/pbclock':
