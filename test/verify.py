@@ -25,6 +25,11 @@ with zipfile.ZipFile(path) as z:
         if filename=='app.js.bin':
             assert b'penbench' in data
             continue
+        assert b'serialno=' not in data and b'/proc/cmdline' not in data
+        for marker in (b'Cvitek Cv1826 for Youdao PineApple V0 version', b'cvitek,cv182x-clk',
+                       b'/proc/device-tree/compatible', b'4.19.164-tag--g4584812ba2ce-dirty',
+                       b'Tue Jan 20 20:10:25 CST 2026'):
+            assert marker in data, (filename,marker)
         assert data==(root/'ui'/filename).read_bytes()
         if filename=='assets/pbclock' or filename.endswith('.so'):
             for mhz in range(1025,1401,25):
