@@ -6,3 +6,6 @@
 /ui/*.amr
 **/__pycache__/
 *.local
+node_modules/
+*.pyc
+*.log
