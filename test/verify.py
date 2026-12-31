@@ -53,9 +53,17 @@ with zipfile.ZipFile(path) as z:
         assert elf['e_flags']&0x400, 'hard-float ABI required'
         assert not any((seg['p_flags'] & 3)==3 for seg in elf.iter_segments() if seg['p_type']=='PT_LOAD')
         if filename.endswith('.so'):
-            if meta['version']=='1.8.2':
+            if meta['version'] in ('1.8.2','1.9.0','1.9.1'):
                 for label in ('实时温度','保护上限','当前频率','当前电压','/sys/class/thermal/thermal_zone1/temp'):
                     assert label.encode()+b'\0' in data,label
+            if meta['version'] in ('1.9.0','1.9.1'):
+                for label in ('强化混合','经典浮点','校验 GB/s','整数或内存校验失败，已停止','浮点校验失败，已停止',
+                              '电池达到 45°C，已暂停','芯片达到 75°C，已暂停','/sys/class/backlight/backlight/bl_power'):
+                    assert label.encode()+b'\0' in data,label
+                assert meta['version'].encode() in z.read('app.js.bin')
+                if meta['version']=='1.9.1':
+                    for label in ('浮点 GFLOPS','点图放大','点图返回'):
+                        assert label.encode()+b'\0' in data,label
             assert elf['e_type']=='ET_DYN'
             exports=[s.name for s in elf.get_section_by_name('.dynsym').iter_symbols() if s['st_shndx']!='SHN_UNDEF']
             assert exports==['custom_init_jsapis']

@@ -1,14 +1,25 @@
 // ARM regression checks. Replace the temperature input only in this test binary.
 #include "bench.h"
 #include "screen.h"
+#include "thermal.h"
 #include <stdio.h>
 #undef NDEBUG
 #include <assert.h>
 static int temp=420;
+static int fake_battery=3100,fake_bl=51,fake_power,raw_soc=-1;
+static int test_sensor(const char *path){
+    if(!strcmp(path,PB_SOC_TEMP))return raw_soc>=0?raw_soc:temp*100;
+    if(!strcmp(path,PB_BAT_TEMP))return fake_battery;
+    if(!strcmp(path,"/sys/class/backlight/backlight/actual_brightness"))return fake_bl;
+    assert(!strcmp(path,"/sys/class/backlight/backlight/bl_power"));
+    return fake_power;
+}
 static int simulated(void){return temp;}
 #define temperature simulated
+#define read_thermal test_sensor
 #include "../native/screen.c"
 #undef temperature
+#undef read_thermal
 static int pref=DEFAULT_MHZ,saved_mv=DEFAULT_MV,requests,next_refresh_mode=-1;
 int boost_preference(int *mv){*mv=saved_mv;return pref;}
 int boost_save(int mhz,int mv){assert(confirm_pair(mhz,mv));pref=mhz;saved_mv=mv;return 1;}
@@ -310,8 +321,105 @@ static void live_temperature_checks(void){
     stop(&u);assert(u.view==HOME && n==requests && !u.confirm_target);
     puts("OK: live sensor scales, precision, CPU and battery refresh, both thresholds, read failures and fresh entry, no requests");
 }
+extern void stress_kernel_checks(void);
+extern int stress_fail_alloc,stress_flip_fp;
+static void stress_ui_checks(void){
+    int requests_at_entry=requests;
+    const int ranges[][2]={{8,552},{180,552},{244,552},{8,316},{8,380}};
+    temp=420;fake_battery=3100;
+    for(int j=0;j<5;j++)for(int top=0;top<=1;top++){
+        Screen ui={.selection=ALL,.top=top,.left=ranges[j][0],.right=ranges[j][1]};
+        Stress *p=&ui.stress;
+        int y=18+55*top,cy=68+55*top;
+        tap(&ui,480,y);assert(ui.view==STRESS && p->state==READY && p->mode==ST_MIXED);
+        tap(&ui,283,cy);assert(p->mode==ST_CLASSIC);
+        tap(&ui,280,cy);assert(p->mode==ST_CLASSIC);
+        tap(&ui,276,cy);assert(p->mode==ST_MIXED);
+        tap(&ui,385,y);assert(p->state==ACTIVE && p->load.src && p->load.dst);
+        tap(&ui,410,cy);assert(p->mode==ST_MIXED && p->state==ACTIVE);
+        tap(&ui,385,y);assert(p->state==PAUSED && !p->load.src && !p->load.dst && !ui.watch.ref);
+        tap(&ui,500,y);assert(p->state==DONE);
+        tap(&ui,500,y);assert(p->state==READY);
+        tap(&ui,415,cy);tap(&ui,385,y);
+        assert(p->state==ACTIVE && p->mode==ST_CLASSIC && !p->load.src && ui.job.id==SIMD_FP);
+        tap(&ui,23,y);assert(ui.view==HOME && !ui.watch.ref && !p->load.dst);
+    }
+    Screen u={.view=STRESS,.selection=ALL,.left=8,.right=552};
+    Stress *p=&u.stress;
+    raw_soc=74999;fake_battery=4499;
+    tap(&u,380,17);
+    assert(p->state==ACTIVE && p->temp==749 && p->battery==449);
+    raw_soc=75000;step(&u);
+    assert(p->state==PAUSED && p->reason==ST_SOC && !p->load.src && !u.watch.ref);
+    raw_soc=-1;fake_battery=4500;
+    tap(&u,380,17);assert(p->state==PAUSED && p->reason==ST_BATTERY && !p->elapsed);
+    fake_battery=-1;tap(&u,380,17);assert(p->reason==ST_NO_TEMP);
+    fake_battery=3000;fake_power=4;tap(&u,380,17);assert(p->reason==ST_DARK);
+    fake_power=0;fake_bl=0;tap(&u,380,17);assert(p->reason==ST_DARK);
+    fake_bl=51;stress_fail_alloc=2;tap(&u,380,17);
+    assert(p->reason==ST_ALLOC && !p->load.src && !u.watch.ref);
+    tap(&u,380,17);assert(p->state==ACTIVE && p->initial==420);
+    p->load.src[ST_WORDS-1]^=1;
+    step(&u);assert(p->state==DONE && p->reason==ST_DATA && !p->rounds && !p->load.src && !u.watch.ref);
+    tap(&u,380,17);stress_flip_fp=47;step(&u);stress_flip_fp=-1;
+    assert(p->state==DONE && p->reason==ST_FLOAT && !p->memory.work && !p->fp.work && !p->load.src && !u.watch.ref);
+    tap(&u,380,17);assert(p->state==ACTIVE && !p->reason && !p->elapsed);
+    step(&u);temp=447;tap(&u,380,17);
+    assert(p->state==PAUSED && p->elapsed>=135000000ull && p->blocks==1 && p->rounds>0);
+    assert(p->initial==420 && p->peak==447 && p->temp==447 && !p->load.src && !u.watch.ref);
+    uint64_t before=p->elapsed,n=p->rounds;
+    step(&u);assert(p->elapsed==before && p->rounds==n);
+    tap(&u,380,17);
+    for(int k=0;k<3;k++)step(&u);
+    assert(p->points==1 && p->memory.rate==p->memory.high && p->memory.rate>0 && !p->blocks);
+    assert(p->fp.rate==p->fp.high && p->fp.rate>0 && p->memory.elapsed+p->fp.elapsed<=p->elapsed);
+    assert(p->elapsed>before && p->rounds>n && fabs(p->memory.work-p->rounds*(ST_BYTES/1e9))<1e-8);
+    assert(fabs(p->fp.work-p->rounds*(ST_FP_OPS/1e9))<1e-8);
+    assert(fabs(p->fp.rate-p->rounds*(double)ST_FP_OPS/p->fp.elapsed)<1e-8);
+    printf("OK: measured %llu rounds mem=%llu ns (%.4f GB/s) fp=%llu ns (%.4f GFLOPS) total=%llu ns\n",
+           (unsigned long long)p->rounds,(unsigned long long)p->memory.elapsed,p->memory.rate,
+           (unsigned long long)p->fp.elapsed,p->fp.rate,(unsigned long long)p->elapsed);
+    n=p->rounds;
+    tap(&u,280,87);assert(!p->focus);
+    tap(&u,283,40);assert(p->focus==FLOAT_CHART && p->state==ACTIVE);
+    step(&u);assert(p->rounds>n && p->memory.window && p->fp.window && p->focus==FLOAT_CHART);
+    tap(&u,400,78);assert(!p->focus);
+    tap(&u,276,112);assert(p->focus==MEMORY_CHART);
+    temp=430;fake_battery=4500;step(&u);
+    assert(p->state==PAUSED && p->reason==ST_BATTERY && p->peak==447 && !p->load.src);
+    fake_battery=3100;tap(&u,380,17);stop(&u);
+    assert(p->state==PAUSED && p->reason==ST_HIDE && !p->load.src && !u.watch.ref);
+    tap(&u,500,17);assert(p->state==DONE && p->rounds && !p->load.src);
+    tap(&u,500,17);assert(p->state==READY && !p->rounds && !p->elapsed && !p->memory.work && !p->fp.work && !p->focus);
+    tap(&u,410,75);tap(&u,370,17);step(&u);tap(&u,500,17);
+    assert(p->state==DONE && p->mode==ST_CLASSIC && p->fp.work>0 && !p->memory.work && !p->rounds && !u.watch.ref);
+    tap(&u,400,78);assert(!p->focus);
+    tap(&u,22,17);assert(u.view==HOME && requests==requests_at_entry);
+    *p=(Stress){.mode=ST_MIXED};
+    for(int i=0;i<63;i++){
+        meter_add(&p->memory,1,1000000000);
+        meter_add(&p->fp,1,1000000000/(i%2?4:2));
+        stress_point(p);
+    }
+    assert(p->points==60 && p->memory.high==1 && p->fp.high==4);
+    for(int i=0;i<60;i++)assert(p->memory.history[i]==1 && p->fp.history[i]==(i%2?2:4));
+    meter_add(&p->memory,1,500000000);meter_add(&p->fp,1,500000000);stress_point(p);
+    assert(p->memory.rate==2 && p->memory.high==2 && p->fp.rate==2 && p->fp.high==4);
+    for(int side=0;side<2;side++)for(int st=ACTIVE;st<=DONE;st++){
+        u.view=STRESS;u.top=side;p->state=st;
+        tap(&u,17,60+55*side);assert(p->focus==MEMORY_CHART);
+        tap(&u,80,60+55*side);assert(!p->focus);
+        tap(&u,444,60+55*side);assert(p->focus==FLOAT_CHART);
+        tap(&u,444,60+55*side);assert(!p->focus && p->state==st);
+    }
+    puts("OK: independent memory and FP32 time windows, 60 paired points, one phase slowed independently, chart zoom in three states");
+    temp=420;
+    puts("OK: mixed and classic, ten layouts, two thermal limits, sensor, dark, pause, hide, restart, failure latching, stats, no boost request");
+}
 void state_checks(void){
     clock_checks();
+    stress_kernel_checks();
+    stress_ui_checks();
     live_temperature_checks();
     grid_checks();
     stock_checks();
