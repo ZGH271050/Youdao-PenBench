@@ -542,7 +542,7 @@ static void frequency_page(Surface s,Screen *u){
     uint32_t accent=rate_color(u->edit);
     snprintf(str,sizeof str,"%.3f GHz   +%g%%",u->edit/1000.,(u->edit-STOCK_MHZ)/10.);
     text(s,x,130,compact?14:16,accent,str);
-    const char *hint=u->edit==LAST_MHZ?"本机曾自动重启，需确认":
+    const char *hint=u->edit==LAST_MHZ?"测试机曾重启，需确认":
         u->edit>DEFAULT_MHZ?"仅经短测，启用需确认":
         full?"切换前先恢复原频":u->boost.mode==M_SCAN?"动态仍为 1.200 GHz":"只保存目标，不会开启";
     text(s,x,153,compact?12:14,u->edit==LAST_MHZ?BAD:PALE,hint);
@@ -559,7 +559,7 @@ static void confirmation_page(Surface s,Screen *u){
     text(s,24,75,34,color,mhz);
     text(s,125,80,18,color,"GHz");
     box(s,184,54,2,46,1,mix(BG,color,100));
-    text(s,201,62,18,color,u->edit==LAST_MHZ?"本机在此档曾自动重启":"此档仅通过短测，长期稳定性未知");
+    text(s,201,62,18,color,u->edit==LAST_MHZ?"测试机在此档曾重启":"此档仅通过短测，长期稳定性未知");
     text(s,201,91,16,WHITE,"可能死机或丢失数据，请先保存重要内容。");
     int w=confirm_width(u),waiting=u->confirm_after!=0;
     button(s,u->left,120,w,44,"取消",2);

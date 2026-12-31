@@ -12,23 +12,10 @@
 #ifndef STATE
 #define STATE "/tmp/penbench-8001797697600226-clock"
 #endif
-#include "device_serial.h"
+#include "identity.h"
 #define STOCK 0x05508101u
 #define TARGET 0x07608101u
 enum { SELECT=0x20, BYPASS=0x30, DIV0=0x40, DIV1=0x44, STATUS=0x904, MPLL=0x908, FPLL=0x910 };
-static int same_device(void){
-    const char *paths[]={"/proc/cmdline","/proc/version","/proc/device-tree/clock-controller/compatible"};
-    const char *expect[]={"serialno=" PEN_SERIAL " ","4.19.164-tag--g4584812ba2ce-dirty","cvitek,cv182x-clk"};
-    for(int i=0;i<3;i++){
-        char buf[512]={0};
-        int fd=open(paths[i],O_RDONLY|O_CLOEXEC);
-        if(fd<0) return 0;
-        int n=read(fd,buf,sizeof buf-1);close(fd);
-        if(n<=0 || !strstr(buf,expect[i])) return 0;
-        if(i==1 && !strstr(buf,"Tue Jan 20 20:10:25 CST 2026")) return 0;
-    }
-    return 1;
-}
 static inline int state_fd(int flags){
     int fd=open(STATE,flags|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK,0600);
     struct stat st;
