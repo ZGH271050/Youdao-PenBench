@@ -231,6 +231,7 @@ static void apply_full(Screen *u,int mhz,int mv,int confirmed){
         u->prev_mv=u->boost.mv;
         u->edit=mhz;u->edit_mv=mv;
         u->confirm_target=confirm_pair(mhz,mv);
+        u->live_soc=u->live_battery=-1;
         u->view=FREQ_CONFIRM;
         u->confirm_after=now_ns()+(mv>DEFAULT_MV || mhz>=1400?1200000000ull:650000000ull);
         return;
@@ -351,6 +352,18 @@ int confirm_tick(Screen *u){
     if(u->view!=FREQ_CONFIRM || !u->confirm_after || now_ns()<u->confirm_after)return 0;
     u->confirm_after=0;
     return 1;
+}
+// The S6 Pro reports the SoC in millidegrees and the battery in centidegrees.
+// Truncate towards zero so a sample just below a stop never displays as at it.
+static int display_tenths(int raw,int units_per_tenth){
+    return raw<0 || raw>=2000*units_per_tenth?-1:raw/units_per_tenth;
+}
+int confirm_temperatures(Screen *u,int soc_raw,int battery_raw){
+    if(u->view!=FREQ_CONFIRM)return 0;
+    int soc=display_tenths(soc_raw,100),bat=display_tenths(battery_raw,10);
+    int changed=soc!=u->live_soc || bat!=u->live_battery;
+    u->live_soc=soc;u->live_battery=bat;
+    return changed;
 }
 int tap(Screen *u,int x,int y){
     if((unsigned)x>=W || (unsigned)y>=H) return 0;
@@ -572,6 +585,34 @@ static void home_controls(Surface target,Screen *u){
 static uint32_t rate_color(int mhz){
     return mhz>=1400?BAD:mhz>DEFAULT_MHZ?GOLD:mhz==DEFAULT_MHZ?MINT:BLUE;
 }
+static void live_column(Surface s,int x,const char *name,int tenths,int limit){
+    char str[40];
+    if(tenths<0)snprintf(str,sizeof str,"%s 未读到",name);
+    else snprintf(str,sizeof str,"%s %d.%d°C",name,tenths/10,tenths%10);
+    text(s,x,10,14,tenths<0 || tenths>=limit*10?BAD:WHITE,str);
+    snprintf(str,sizeof str,"%s %d°C",name,limit);
+    text(s,x,29,14,PALE,str);
+}
+static void confirmation_header(Surface s,const Screen *u){
+    const Boost *b=&u->boost;
+    char freq[32],volts[32];
+    box(s,162,5,1,29,0,TRACK);
+    text(s,172,10,14,MINT,"实时温度");
+    text(s,172,29,14,GOLD,"保护上限");
+    live_column(s,238,"CPU",u->live_soc,OC_SOC_C);
+    live_column(s,327,"电池",u->live_battery,OC_BAT_C);
+    box(s,415,5,1,29,0,TRACK);
+    if(b->busy)strcpy(freq,"切换中");
+    else if(!b->mhz)strcpy(freq,"未读到");
+    else snprintf(freq,sizeof freq,"%.3f GHz",b->mhz/1000.);
+    if(b->busy)strcpy(volts,"切换中");
+    else if(!valid_mv(b->mv))strcpy(volts,"未读到");
+    else snprintf(volts,sizeof volts,"%.3f V",b->mv/1000.);
+    text(s,423,10,12,MUTED,"当前频率");
+    text(s,423,29,12,MUTED,"当前电压");
+    right(s,549,10,14,WHITE,freq);
+    right(s,549,29,14,b->mv>DEFAULT_MV?GOLD:WHITE,volts);
+}
 static void frequency_header(Surface s,const Screen *u){
     int confirm=u->view==FREQ_CONFIRM,volt=u->view==VOLT_PICK;
     back(s);
@@ -580,13 +621,12 @@ static void frequency_header(Surface s,const Screen *u){
         char target[48];
         snprintf(target,sizeof target,"目标 %.3f GHz",u->edit/1000.);
         center(s,254,18,16,rate_color(u->edit),target);
-    }else if(!confirm){
+    }else if(confirm){
+        confirmation_header(s,u);
+        return;
+    }else{
         text(s,126,19,14,MUTED,"GHz");
         button(s,187,3,134,33,"重置频率电压",2);
-    }else{
-        char stops[64];
-        snprintf(stops,sizeof stops,"CPU %d°C  ·  电池 %d°C",OC_SOC_C,OC_BAT_C);
-        center(s,267,19,14,PALE,stops);
     }
     char live[72];
     const Boost *b=&u->boost;

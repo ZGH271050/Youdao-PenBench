@@ -1,6 +1,18 @@
 #include <jsmodules/JSCModuleExtension.h>
 #include "screen.h"
+#include <stdio.h>
 #include <string.h>
+// The confirmation page only reads these sensors. Protection is independent
+// and runs in pbclock against the unrounded kernel values.
+static int read_thermal(const char *path){
+    FILE *f=fopen(path,"r");
+    if(!f)return -1;
+    int raw=-1;
+    char trailing;
+    int ok=fscanf(f,"%d %c",&raw,&trailing)==1;
+    fclose(f);
+    return ok?raw:-1;
+}
 static Screen ui;
 static JSValue render(JSContext *ctx, JSValueConst self,int argc,JSValueConst *args){
     (void)self;
@@ -17,9 +29,16 @@ static JSValue render(JSContext *ctx, JSValueConst self,int argc,JSValueConst *a
         TextState job=ui.text.data;
         if(cmd!=3)boost_refresh(&ui.boost);
         if(ui.view!=HOME)text_refresh(&ui.text);
-        int unlocked=confirm_tick(&ui);
+        int changed=confirm_tick(&ui);
+        // Read on entry and on normal one-second ticks, including the tick
+        // that unlocks confirmation. Skip the rapid anti-double-tap ticks.
+        if(ui.view==FREQ_CONFIRM && (cmd || !ui.confirm_after)){
+            int soc=read_thermal("/sys/class/thermal/thermal_zone0/temp");
+            int bat=read_thermal("/sys/class/thermal/thermal_zone1/temp");
+            changed|=confirm_temperatures(&ui,soc,bat);
+        }
         int fast=ui.boost.busy || ui.confirm_after || (ui.view!=HOME && ui.text.data.state==JOB_WORK);
-        if(!cmd && !unlocked && !memcmp(&before,&ui.boost,sizeof before) && !memcmp(&job,&ui.text.data,sizeof job))
+        if(!cmd && !changed && !memcmp(&before,&ui.boost,sizeof before) && !memcmp(&job,&ui.text.data,sizeof job))
             return JS_NewInt32(ctx,fast?18:10);
         Surface frame={(uint32_t*)data,W,H};
         if(!cmd && ui.view==HOME && before.busy==ui.boost.busy)update_home(frame,&ui);

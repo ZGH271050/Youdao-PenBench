@@ -23,6 +23,7 @@ typedef struct {
     int top,left,right;
     int choice,edit,from,prev_mode,prev_mhz;
     int choice_mv,edit_mv,draft_mv,prev_mv,confirm_target;
+    int live_soc,live_battery; // Tenths of a degree on the confirmation screen, -1 if missing.
     uint64_t confirm_after;
     Stress stress;
     PenWatch watch;
@@ -39,5 +40,6 @@ void stop(Screen *u);
 void step(Screen *u);
 int tap(Screen *u,int x,int y);
 int confirm_tick(Screen *u);
+int confirm_temperatures(Screen *u,int soc_raw,int battery_raw);
 void draw(Surface s,Screen *u);
 void update_home(Surface s,Screen *u);
