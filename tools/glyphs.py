@@ -7,7 +7,7 @@ base = Path(__file__).resolve().parents[1]
 out = base/'build'
 fontpath = os.environ.get('PEN_FONT',r'C:\Windows\Fonts\NotoSansSC-VF.ttf')
 chars = re.sub(r'[^\u4e00-\u9fff]', '', (base/'native'/'screen.c').read_text('utf8'))
-latin = ''.join(chr(i) for i in range(32,127))+'°·×，。'
+latin = ''.join(chr(i) for i in range(32,127))+'°·×，。、'
 panel_chars = '温度功耗外接'
 def table(name, sizes):
     data, records = bytearray(), []

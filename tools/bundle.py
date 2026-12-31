@@ -14,7 +14,9 @@ guide = (root/'tools/guide.html').read_text('utf8')
 for key, value in [('VERSION',version),('SIZE',str(len(package))),('SHA256',digest)]:
     guide = guide.replace('{{'+key+'}}', value)
 (out/(name+'.amr')).write_bytes(package)
+manual=f'极速跑分-{version}-压测与选频.html'
+(out/manual).write_text(guide,'utf8',newline='\n')
 with zipfile.ZipFile(out/(name+'.zip'),'w',zipfile.ZIP_DEFLATED) as z:
     z.writestr(name+'.amr',package)
-    z.writestr(name+'-选频与调压指南.html',guide.encode('utf8'))
+    z.writestr(manual,guide.encode('utf8'))
 print(name,digest)
