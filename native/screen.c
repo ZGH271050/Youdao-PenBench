@@ -1,0 +1,809 @@
+#include "screen.h"
+#include <stdio.h>
+#include <math.h>
+#include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <time.h>
+
+#ifndef SAVE_PATH
+#define SAVE_PATH "/userdata/penbench-8001797697600226-v1.bin"
+#endif
+#define MAGIC 0x31425053u
+#define LIME 0xd3f979
+#define INK 0x132211
+#define PALE 0xacc0d5
+#define SURFACE 0x172333
+static const char *title[]={"整数加法","浮点乘加","内存复制","随机延迟","透明混合","图像缩放"};
+static const char *type[]={"CPU","CPU","内存","内存","软绘","软绘"};
+static const char *unit[]={"GOPS","GFLOPS","MB/s","ns","MPix/s","MPix/s"};
+static const char *spec[]={"4 路独立 INT32 加法","NEON 4 路 FP32 乘加","4 MiB 连续复制","4 MiB 随机指针追逐","560×170 逐像素混合","320×180 双线性放大至 560×170"};
+static const uint32_t color[]={0x87baff,0x87baff,0x55e4c5,0x55e4c5,0xffba80,0xffba80};
+static const double ref[]={1.9021,7.8054,1034.3990,163.0604,103.6474,21.3947};
+static int count(int mask){return __builtin_popcount((unsigned)mask);}
+static int first(int mask){return __builtin_ctz((unsigned)mask);}
+static int next(int mask,int i){
+    int tail=mask & ~((2<<i)-1);
+    return tail?first(tail):-1;
+}
+static double ratio(int i,double measurement,double base){
+    return i==CHASE?base/measurement:measurement/base;
+}
+static int index_of(const Report *r,unsigned mask){
+    double logsum=0;
+    for(int i=0;i<COUNT;i++) if(mask&(1<<i))
+        logsum+=log(ratio(i,r->item[i].median,ref[i]));
+    return (int)(1000*exp(logsum/count(mask))+.5);
+}
+static int save_report(const Report *r){
+    int fd=open(SAVE_PATH ".tmp",O_CREAT|O_WRONLY|O_TRUNC|O_NOFOLLOW,0600);
+    if(fd<0) return 0;
+    int ok=write(fd,r,sizeof *r)==sizeof *r;
+    if(close(fd)!=0) ok=0;
+    if(ok && !rename(SAVE_PATH ".tmp",SAVE_PATH)) return 1;
+    unlink(SAVE_PATH ".tmp");return 0;
+}
+static int valid(Report *r){
+    if(r->signature!=MAGIC || !r->mask || r->mask>ALL) return 0;
+    for(int i=0;i<COUNT;i++){
+        if(!(r->before[i]>=0 && r->before[i]<1e6)) return 0;
+        if(!(r->mask&(1<<i))) continue;
+        for(int j=0;j<N;j++){
+            double v=r->item[i].sample[j];
+            if(!(v>0.00001 && v<1e6 && ratio(i,v,ref[i])<100)) return 0;
+        }
+        summarize(&r->item[i],i);
+    }
+    return 1;
+}
+// Leave the occupied corner free. Only inspect the existing PenPulse state.
+static void layout(Screen *u){
+    u->top=0; u->left=8; u->right=552;
+    int fd=open("/tmp/penpulse-8001797697600126/control",O_RDONLY|O_NOFOLLOW);
+    if(fd<0) return;
+    uint32_t h[4]={0},pos=0;
+    int ok=read(fd,h,sizeof h)==sizeof h;
+    if(pread(fd,&pos,sizeof pos,24+64*20)!=sizeof pos) pos=0;
+    close(fd);
+    struct timespec ts;
+    clock_gettime(CLOCK_BOOTTIME,&ts);
+    uint32_t ms=(uint32_t)ts.tv_sec*1000u+ts.tv_nsec/1000000;
+    if(!ok || h[0]!=0x50500102 || !(h[1]&1) || ms-h[3]>3000) return;
+    int w=(h[1]&2)?232:168;
+    int x=pos?(int)((pos-1)&65535):(h[1]&8?W-w-4:4);
+    int y=pos?(int)((pos-1)>>16):(h[1]&16?H-54:4);
+    if(x>W-w) x=W-w;
+    u->top=y<62;
+    if(x+w/2<W/2) u->left=x+w+8; else u->right=x-8;
+}
+static int screen_off(void){
+    FILE *f=fopen("/sys/class/backlight/backlight/actual_brightness","r");
+    if(!f) return 0;
+    int v=-1;
+    if(fscanf(f,"%d",&v)!=1) v=-1;
+    fclose(f);return v==0;
+}
+static int check_stress(Stress *p){
+    p->temp=temperature();
+    if(p->temp>p->peak) p->peak=p->temp;
+    p->reason=p->temp<0?1:p->temp>=750?2:screen_off()?3:0;
+    if(p->reason) p->state=PAUSED;
+    return !p->reason;
+}
+static void load_slice(Screen *u){
+    Stress *p=&u->stress;
+    if(p->state!=ACTIVE || !check_stress(p)){pen_close(&u->watch);return;}
+    uint64_t start=now_ns();
+    double value=0;
+    for(int i=0;i<5;i++){
+        if(pen_hit(&u->watch,0)){
+            p->state=PAUSED;p->reason=5;pen_close(&u->watch);return;
+        }
+        value+=measure(&u->job,27)*.2;
+    }
+    uint64_t dt=now_ns()-start;
+    p->elapsed+=dt;
+    p->work+=value*(dt/1e9);
+    p->acc+=value;
+    if(++p->blocks==4){
+        p->rate=p->acc/4;
+        p->blocks=0;p->acc=0;
+        if(p->rate>p->high) p->high=p->rate;
+        if(p->points==60){
+            memmove(p->history,p->history+1,59*sizeof(double));
+            p->points--;
+        }
+        p->history[p->points++]=p->rate;
+    }
+    if(p->blocks==0 && !check_stress(p))pen_close(&u->watch);
+}
+void stop(Screen *u){
+    u->confirm_after=0;u->edit=0;
+    pen_close(&u->watch);
+    finish(&u->job);
+    if(u->view==TEXT_TEST)text_stop(&u->text);
+    if(u->view==STRESS && u->stress.state==ACTIVE){
+        u->stress.state=PAUSED; u->stress.reason=4;
+    }
+    if(u->view==STRESS && u->stress.state==PAUSED) return;
+    u->view=HOME;
+}
+void open_screen(Screen *u){
+    stop(u);
+    layout(u);
+    u->choice=boost_preference();
+    boost_refresh(&u->boost);
+    u->selection=ALL;
+    u->notice=0;
+    int fd=open(SAVE_PATH,O_RDONLY|O_NOFOLLOW);
+    if(fd>=0){
+        Report r={0};
+        if(read(fd,&r,sizeof r)==sizeof r && valid(&r)) u->last=r;
+        close(fd);
+    }
+}
+static void begin(Screen *u,int mask){
+    if(!mask) return;
+    boost_refresh(&u->boost);
+    text_refresh(&u->text);
+    if(u->text.data.state==JOB_WORK){u->notice=6;return;}
+    if(u->boost.busy) return;
+    if(pen_start(&u->watch)){u->notice=7;return;}
+    u->run_mhz=u->boost.mhz;
+    u->notice=0;
+    u->view=RUN;
+    u->run=(Report){.mask=mask,.signature=MAGIC,.start_temp=temperature()};
+    u->idx=first(mask); u->round=-1; u->start=now_ns();
+}
+void step(Screen *u){
+    if(u->view==STRESS){load_slice(u);return;}
+    if(u->view!=RUN) return;
+    if(pen_hit(&u->watch,0)){stop(u);u->notice=7;return;}
+    int t=temperature();
+    if(t>=800 || now_ns()-u->start>15000000000ull){
+        stop(u);u->notice=t>=800?1:2;return;
+    }
+    int i=u->idx;
+    if(u->round<0){
+        if(!prepare(&u->job,i)){stop(u);u->notice=3;return;}
+        measure(&u->job,14);
+        u->round=0;
+        return;
+    }
+    Result *r=&u->run.item[i];
+    r->sample[u->round++]=measure(&u->job,60);
+    if(u->round<N) return;
+    summarize(r,i);
+    finish(&u->job);
+    u->idx=next(u->run.mask,i);
+    u->round=-1;
+    if(pen_hit(&u->watch,0)){stop(u);u->notice=7;return;}
+    if(u->idx>=0) return;
+    pen_close(&u->watch);
+    boost_refresh(&u->boost);
+    if(u->run_mhz!=u->boost.mhz){stop(u);u->notice=5;return;}
+    u->run.ms=(now_ns()-u->start)/1000000;
+    u->run.end_temp=temperature();
+    for(int j=0;j<COUNT;j++)
+        u->run.before[j]=(u->last.mask&(1u<<j))?u->last.item[j].median:u->last.before[j];
+    u->last=u->run;
+    u->notice=save_report(&u->last)?0:4;
+    u->detail=i;
+    u->view=count(u->last.mask)==1?DETAIL:REPORT;
+}
+static int cell(int x,int y){
+    if(x<8 || x>=552 || y<39 || y>=115) return -1;
+    return ((x-8)/183)*2+(y>=77);
+}
+// A single geometry for painting and hit testing, including both PenPulse
+// sizes, the mirrored overlay position and the vertically rotated layout.
+typedef struct {int full,choose,dynamic,tools,test,full_w,choose_w,dyn_w,tool_w,test_w;} HomeRow;
+static HomeRow home_row(const Screen *u){
+    int span=u->right-u->left, gap=span<400?4:6;
+    int choose=span<400?34:44, usable=span-3*gap-choose-2;
+    int fw=usable*(span<400?27:23)/100, dw=usable*25/100, tw=usable*23/100;
+    int x=u->left, pick=x+fw+2, second=pick+choose+gap, tools=second+dw+gap, test=tools+tw+gap;
+    return (HomeRow){x,pick,second,tools,test,fw,choose,dw,tw,u->right-test};
+}
+static int target_mhz(const Screen *u){
+    const Boost *b=&u->boost;
+    if(b->mode==M_MANUAL && !b->busy && full_rate(b->mhz))return b->mhz;
+    return full_rate(u->choice)?u->choice:DEFAULT_MHZ;
+}
+static void save_choice(Screen *u,int mhz){
+    if(mhz==u->choice)return;
+    if(boost_save(mhz))u->choice=mhz;
+    else u->notice=8;
+}
+static void apply_full(Screen *u,int mhz,int confirmed){
+    if(!full_rate(mhz))return;
+    text_refresh(&u->text);
+    if(u->text.data.state==JOB_WORK){u->view=HOME;u->notice=6;return;}
+    if(mhz>DEFAULT_MHZ && !confirmed){
+        u->from=u->view;
+        u->prev_mode=u->boost.mode;
+        u->prev_mhz=u->boost.mhz;
+        u->edit=mhz;
+        u->view=FREQ_CONFIRM;
+        u->confirm_after=now_ns()+650000000ull;
+        return;
+    }
+    u->view=HOME;
+    if(boost_request(&u->boost,M_MANUAL,mhz,confirmed))save_choice(u,mhz);
+    else if(!u->boost.reason)u->notice=9;
+}
+static void mode_tap(Screen *u,int mode){
+    text_refresh(&u->text);
+    if(u->boost.busy)return;
+    // The button is always a stop when this mode is already enabled.
+    // A lost worker with a known clock can only be restored.
+    if(u->boost.mode==mode || (mode==M_MANUAL && u->boost.mode==M_OFF && full_rate(u->boost.mhz))){
+        if(!boost_request(&u->boost,M_OFF,STOCK_MHZ,0) && !u->boost.reason)u->notice=9;
+        return;
+    }
+    if(u->text.data.state==JOB_WORK){u->notice=6;return;}
+    if(mode==M_MANUAL)apply_full(u,target_mhz(u),0);
+    else if(!boost_request(&u->boost,M_SCAN,DEFAULT_MHZ,0) && !u->boost.reason)u->notice=9;
+}
+enum { CHIP_X=10, CHIP_Y=40, CHIP_DX=68, CHIP_DY=39, CHIP_W=64, CHIP_H=35, COLS=8 };
+static int chip_at(int x,int y){
+    x-=CHIP_X;y-=CHIP_Y;
+    if(x<0 || y<0 || x>=COLS*CHIP_DX || y>=2*CHIP_DY ||
+       x%CHIP_DX>=CHIP_W || y%CHIP_DY>=CHIP_H)return -1;
+    return x/CHIP_DX+COLS*(y/CHIP_DY);
+}
+static int save_width(const Screen *u){return u->right-u->left<400?112:144;}
+static int confirm_width(const Screen *u){return (u->right-u->left-10)/2;}
+static void freq_tap(Screen *u,int x,int y){
+    int back=y<39 && x<48;
+    int bottom=y>=120 && y<164 && x>=u->left && x<u->right;
+    if(u->view==FREQ_CONFIRM){
+        if(back || (bottom && x<u->left+confirm_width(u))){
+            u->view=u->from;u->confirm_after=0;
+            return;
+        }
+        if(!bottom || x<u->right-confirm_width(u) || u->confirm_after)return;
+        boost_refresh(&u->boost);
+        if(u->boost.busy || u->boost.mode!=u->prev_mode ||
+           (u->prev_mode!=M_SCAN && u->boost.mhz!=u->prev_mhz)){
+            u->view=HOME;u->notice=9;return;
+        }
+        apply_full(u,u->edit,u->edit);
+        return;
+    }
+    if(back){u->view=HOME;return;}
+    int index=chip_at(x,y);
+    if(index>=0){u->edit=full_rates[index].mhz;return;}
+    if(x>=187 && x<321 && y>=3 && y<36){u->edit=DEFAULT_MHZ;return;}
+    if(!bottom || x<u->right-save_width(u) || u->boost.busy || !full_rate(u->edit))return;
+    int was_full=u->boost.mode==M_MANUAL;
+    boost_refresh(&u->boost);
+    if(u->boost.busy || was_full!=(u->boost.mode==M_MANUAL)){
+        u->view=HOME;u->notice=9;return;
+    }
+    if(was_full && u->edit!=u->boost.mhz)apply_full(u,u->edit,0);
+    else{save_choice(u,u->edit);u->view=HOME;}
+}
+// Repaint once when the second button becomes available. Discard a pending
+// confirmation when the application is hidden or the user backs out.
+int confirm_tick(Screen *u){
+    if(u->view!=FREQ_CONFIRM || !u->confirm_after || now_ns()<u->confirm_after)return 0;
+    u->confirm_after=0;
+    return 1;
+}
+int tap(Screen *u,int x,int y){
+    if((unsigned)x>=W || (unsigned)y>=H) return 0;
+    if(u->top) y=(y+115)%170;
+    if(u->view==FREQ_PICK || u->view==FREQ_CONFIRM){freq_tap(u,x,y);return 0;}
+    int i=cell(x,y);
+    if(u->view==RUN){
+        if(x>=450 && y<50) stop(u);
+        return 0;
+    }
+    if(u->view==STRESS){
+        Stress *p=&u->stress;
+        if(y>=39) return 0;
+        if(x<48){
+            p->state=DONE;stop(u);
+        }else if(x>=450 && p->state!=READY && p->state!=DONE){
+            p->state=DONE;p->reason=0;pen_close(&u->watch);finish(&u->job);
+        }else if(x>=320 && x<450){
+            if(p->state==ACTIVE){
+                p->state=PAUSED;p->reason=0;pen_close(&u->watch);check_stress(p);
+            }else{
+                if(p->state==DONE) *p=(Stress){0};
+                if(check_stress(p) && prepare(&u->job,SIMD_FP)){
+                    if(pen_start(&u->watch)){p->state=PAUSED;p->reason=5;}
+                    else p->state=ACTIVE;
+                }
+            }
+        }
+        return 0;
+    }
+    if(u->view==VIDEO_SETUP){
+        if(y<39 && x<48){u->view=TOOLS;video_refresh(&u->video);return 0;}
+        if(y>=40 && y<115 && x>=8 && x<552 && (x-8)%183<177){
+            int mode=(x-8)/183;
+            video_choose(&u->video,mode);
+        }
+        return 0;
+    }
+    if(u->view==TEXT_TEST || u->view==TOOLS){
+        if(y<39 && x<48){
+            if(u->view==TEXT_TEST){text_stop(&u->text);u->view=TOOLS;}
+            else u->view=HOME;
+            return 0;
+        }
+        text_refresh(&u->text);
+        if(u->view==TEXT_TEST){
+            if(y<39 && x>=438){
+                if(u->text.data.state==JOB_WORK)text_stop(&u->text);
+                else if(!u->boost.busy)text_begin(&u->text,TXT_TRANSLATE);
+            }
+            return 0;
+        }
+        if(y<39 && x>=265 && x<393){
+            video_refresh(&u->video);u->view=VIDEO_SETUP;return 0;
+        }
+        if(y>=40 && y<115 && x>=8 && x<552){
+            if(x<188){
+                if(u->text.data.state!=JOB_WORK)mode_tap(u,M_SCAN);
+            }else if(x>=191 && x<369){
+                if(u->text.data.state==JOB_WORK && u->text.data.kind==TXT_WARM)text_stop(&u->text);
+                else if(!u->boost.busy)text_begin(&u->text,TXT_WARM);
+            }else if(x>=374 && !u->boost.busy && u->text.data.state!=JOB_WORK){
+                text_begin(&u->text,TXT_TRANSLATE);u->view=TEXT_TEST;
+            }
+        }
+        return 0;
+    }
+    if(y<39 && x<48){
+        if(u->view==HOME) return 1;
+        u->view=u->view==DETAIL && count(u->last.mask)>1?REPORT:HOME;
+        u->notice=0;return 0;
+    }
+    if(u->view==HOME){
+        u->notice=0;
+        if(i>=0) u->selection^=1<<i;
+        else if(y>=120 && y<164 && x>=u->left && x<u->right){
+            HomeRow r=home_row(u);
+            if(x<r.full+r.full_w)mode_tap(u,M_MANUAL);
+            else if(x>=r.choose && x<r.choose+r.choose_w && !u->boost.busy){
+                boost_refresh(&u->boost);
+                if(!u->boost.busy){u->edit=target_mhz(u);u->view=FREQ_PICK;}
+            }
+            else if(x>=r.dynamic && x<r.dynamic+r.dyn_w)mode_tap(u,M_SCAN);
+            else if(x>=r.test)begin(u,u->selection);
+            else if(x>=r.tools && x<r.tools+r.tool_w){
+                u->view=TOOLS;boost_refresh(&u->boost);text_refresh(&u->text);video_refresh(&u->video);
+            }
+        }
+        else if(y<39 && x>=144){
+            if(x<219) u->selection=u->selection==ALL?0:ALL;
+            else if(x<320) begin(u,3);
+            else if(x<422){
+                if(u->last.mask){u->view=REPORT;
+                    if(count(u->last.mask)==1){u->view=DETAIL;u->detail=first(u->last.mask);}}
+            }else{
+                text_refresh(&u->text);
+                if(u->text.data.state==JOB_WORK){u->notice=6;return 0;}
+                u->stress=(Stress){.temp=temperature()};
+                u->stress.peak=u->stress.temp;
+                u->view=STRESS;
+            }
+        }
+    }else if(u->view==REPORT){
+        if(i>=0 && (u->last.mask&(1u<<i))){u->view=DETAIL;u->detail=i;}
+        if(x>=440 && y<39) begin(u,u->last.mask);
+    }else if(u->view==DETAIL){
+        if(x>=440 && y<39) begin(u,1<<u->detail);
+    }
+    return 0;
+}
+static void back(Surface s){
+    line(s,27,11,19,19,3,WHITE);line(s,19,19,27,27,3,WHITE);
+}
+static void button(Surface s,int x,int y,int w,int h,const char *label,int bright){
+    box(s,x,y,w,h,9,bright==1?LIME:bright==2?0x233c58:SURFACE);
+    center(s,x+w/2,y+h/2-1,16,bright==1?INK:bright==2?BLUE:bright==3?0x627388:WHITE,label);
+}
+static void fmt(char *b,double v){
+    snprintf(b,32,v>=1000?"%.0f":v>=100?"%.1f":v>=10?"%.2f":"%.3f",v);
+}
+static const char *why[]={"","设备不匹配","温度保护","测温异常","系统调频","供电变化","切换失败","请恢复或重启","应用已更新","监测中断","未找到笔头","电量异常","频率校验失败","时钟未锁定","时钟源异常"};
+_Static_assert(sizeof why / sizeof *why==B_LAST+1,"clock reasons");
+static void home_controls(Surface s,Screen *u);
+static void home(Surface s,Screen *u){
+    char b[64];
+    back(s);
+    text(s,48,18,18,WHITE,"极速跑分");
+    button(s,144,3,72,33,u->selection==ALL?"清空":"全选",0);
+    button(s,222,3,94,33,"仅测 CPU",2);
+    button(s,322,3,96,33,"上次成绩",u->last.mask?0:3);
+    button(s,424,3,127,33,"CPU 压测",2);
+    home_controls(s,u);
+    Boost *oc=&u->boost;
+    HomeRow r=home_row(u);
+    for(int i=0;i<COUNT;i++){
+        int x=8+i/2*183,y=40+i%2*38,on=u->selection&(1<<i);
+        uint32_t c=on?color[i]:MUTED;
+        box(s,x,y,177,35,9,on?mix(BG,color[i],39):SURFACE);
+        box(s,x+11,y+8,19,19,6,on?c:0x455365);
+        if(on){
+            line(s,x+15,y+17,x+19,y+21,2.5,BG);line(s,x+19,y+21,x+26,y+13,2.5,BG);
+        }else box(s,x+13,y+10,15,15,4,SURFACE);
+        text(s,x+39,y+17,16,on?WHITE:PALE,title[i]);
+        right(s,x+164,y+17,14,c,i==1?"NEON":type[i]);
+    }
+    snprintf(b,sizeof b,"开始测试  ·  %d 项",count(u->selection));
+    if(r.test_w<126)snprintf(b,sizeof b,"测 %d 项",count(u->selection));
+    button(s,r.test,120,r.test_w,44,u->selection?b:(r.test_w>=90?"请先选择":"请勾选"),u->selection && !oc->busy?1:3);
+}
+// Both choices are visible on the home page. The active mode and the
+// observed frequency are separate: a dynamic worker can be at 1000 MHz.
+static void clock_card(Surface s,int x,int w,const Boost *b,int mode,int mhz,const char *note){
+    int full=mode==M_MANUAL;
+    int orphan=full && b->mode==M_OFF && full_rate(b->mhz);
+    int on=b->mode==mode || orphan;
+    int pending=b->busy && (b->target==mode || (b->target==M_OFF && on));
+    uint32_t accent=full?GOLD:MINT;
+    int wide=w>=106;
+    box(s,x,5,w,44,10,on?(full?0x422e1d:0x123c36):SURFACE);
+    const char *name=full?"全程超频":"动态超频";
+    char value[48];
+    snprintf(value,sizeof value,"%.3f GHz",mhz/1000.);
+    const char *desc=full?value:on?(b->mhz==DEFAULT_MHZ?"已开  加速中":"已开  待抬笔"):"抬笔后提频";
+    if(pending)desc="切换中";
+    else if(!b->mhz && !b->guarded)desc="不可用";
+    int mid=x+w/2;
+    if(wide){
+        int sx=mid-49;
+        box(s,sx,11,27,16,8,on?accent:0x495b70);
+        dot(s,sx+(on?19:8),18.5f,5.5f,on?INK:WHITE);
+        text(s,mid-16,18,16,on?accent:WHITE,name);
+    }else{
+        int compact=w<72;
+        dot(s,mid-(compact?20:31),18,3,on?accent:0x6b8097);
+        center(s,mid+4,18,14,on?accent:WHITE,compact?(full?"全程":"动态"):name);
+    }
+    if(!wide && !full && width(12,desc)>w-2)desc=on?(b->mhz==DEFAULT_MHZ?"加速中":"待抬笔"):"抬笔提频";
+    if(note && width(12,note)>w-2)note=b->reason==B_RECOVER?"请重启":"操作失败";
+    uint32_t fg=note?BAD:pending?MUTED:full && mhz==LAST_MHZ?BAD:on?accent:full && mhz>DEFAULT_MHZ?GOLD:PALE;
+    center(s,mid,36,12,fg,note?note:desc);
+}
+static void home_controls(Surface target,Screen *u){
+    int offset=target.h==H?115:0;
+    Surface s={target.data+offset*W,W,55};
+    HomeRow r=home_row(u);
+    const Boost *oc=&u->boost;
+    const char *msg[]={"","温度高","超时","内存不足","未能保存","频率变动","任务未完成","扫词优先","选频保存失败","状态已变"};
+    const char *note=u->notice?msg[u->notice]:(oc->reason && !oc->busy?why[oc->reason]:NULL);
+    clock_card(s,r.full,r.full_w,oc,M_MANUAL,target_mhz(u),note);
+    box(s,r.choose,5,r.choose_w,44,9,0x233c58);
+    int cx=r.choose+r.choose_w/2;
+    uint32_t ic=oc->busy?MUTED:BLUE;
+    for(int n=0;n<2;n++){
+        int y=15+7*n;
+        line(s,cx-9,y,cx+9,y,1.8f,ic);
+        dot(s,cx+(n?-4:4),y,2.8f,ic);
+    }
+    center(s,cx,36,12,ic,"选频");
+    clock_card(s,r.dynamic,r.dyn_w,oc,M_SCAN,DEFAULT_MHZ,NULL);
+    int mid=r.tools+r.tool_w/2,wide=r.tool_w>=90;
+    box(s,r.tools,5,r.tool_w,44,10,0x203448);
+    center(s,mid-(wide?5:0),18,wide?16:14,BLUE,"加速工具");
+    if(wide){
+        line(s,mid+33,15,mid+37,19,2,BLUE);
+        line(s,mid+37,19,mid+33,23,2,BLUE);
+    }
+    char v[64];
+    if(!oc->mhz)snprintf(v,sizeof v,"%s",oc->guarded?"切换中":wide?"未读到频率":"无法读取");
+    else{
+        snprintf(v,sizeof v,"%.3f GHz · %d°C",oc->mhz/1000.,oc->degrees);
+        if(oc->degrees<0 || width(12,v)>r.tool_w-4)snprintf(v,sizeof v,"%.3f GHz",oc->mhz/1000.);
+    }
+    center(s,mid,36,12,oc->mhz>STOCK_MHZ?GOLD:PALE,v);
+}
+static uint32_t rate_color(int mhz){
+    return mhz==LAST_MHZ?BAD:mhz>DEFAULT_MHZ?GOLD:mhz==DEFAULT_MHZ?MINT:BLUE;
+}
+static void frequency_header(Surface s,const Screen *u,int confirm){
+    back(s);
+    text(s,46,18,18,WHITE,confirm?"确认全程超频":"全程选频");
+    if(!confirm){
+        text(s,126,19,14,MUTED,"GHz");
+        button(s,187,3,134,33,"默认 1.200",2);
+    }else{
+        char stops[64];
+        snprintf(stops,sizeof stops,"CPU %d°C  ·  电池 %d°C",OC_SOC_C,OC_BAT_C);
+        center(s,267,19,14,PALE,stops);
+    }
+    char live[72];
+    const Boost *b=&u->boost;
+    if(b->busy)strcpy(live,"切换中");
+    else if(!b->mhz)strcpy(live,"当前频率不可用");
+    else if(b->degrees>=0)snprintf(live,sizeof live,"当前 %.3f GHz  ·  %d°C",b->mhz/1000.,b->degrees);
+    else snprintf(live,sizeof live,"当前 %.3f GHz",b->mhz/1000.);
+    right(s,548,18,16,PALE,live);
+}
+static void frequency_page(Surface s,Screen *u){
+    frequency_header(s,u,0);
+    char str[80];
+    for(int i=0;i<RATE_COUNT;i++){
+        int x=CHIP_X+i%COLS*CHIP_DX,y=CHIP_Y+i/COLS*CHIP_DY;
+        int mhz=full_rates[i].mhz,chosen=mhz==u->edit;
+        uint32_t accent=rate_color(mhz);
+        box(s,x,y,CHIP_W,CHIP_H,8,chosen?accent:mix(BG,accent,mhz<=DEFAULT_MHZ?41:33));
+        snprintf(str,sizeof str,"%.3f",mhz/1000.);
+        center(s,x+CHIP_W/2,y+17,16,chosen?BG:mhz<DEFAULT_MHZ?WHITE:accent,str);
+    }
+    int w=save_width(u),x=u->left+4,compact=u->right-u->left<400;
+    int full=u->boost.mode==M_MANUAL;
+    uint32_t accent=rate_color(u->edit);
+    snprintf(str,sizeof str,"%.3f GHz   +%g%%",u->edit/1000.,(u->edit-STOCK_MHZ)/10.);
+    text(s,x,130,compact?14:16,accent,str);
+    const char *hint=u->edit==LAST_MHZ?"本机曾自动重启，需确认":
+        u->edit>DEFAULT_MHZ?"仅经短测，启用需确认":
+        full?"切换前先恢复原频":u->boost.mode==M_SCAN?"动态仍为 1.200 GHz":"只保存目标，不会开启";
+    text(s,x,153,compact?12:14,u->edit==LAST_MHZ?BAD:PALE,hint);
+    int unchanged=full && u->boost.mhz==u->edit;
+    const char *label=u->boost.busy?"切换中":unchanged?"返回首页":full?
+        (u->edit>DEFAULT_MHZ?"下一步":"应用频率"):"保存频率";
+    button(s,u->right-w,120,w,44,label,u->boost.busy?3:1);
+}
+static void confirmation_page(Surface s,Screen *u){
+    frequency_header(s,u,1);
+    uint32_t color=rate_color(u->edit);
+    box(s,8,40,544,74,11,mix(BG,color,26));
+    char mhz[16];snprintf(mhz,sizeof mhz,"%.3f",u->edit/1000.);
+    text(s,24,75,34,color,mhz);
+    text(s,125,80,18,color,"GHz");
+    box(s,184,54,2,46,1,mix(BG,color,100));
+    text(s,201,62,18,color,u->edit==LAST_MHZ?"本机在此档曾自动重启":"此档仅通过短测，长期稳定性未知");
+    text(s,201,91,16,WHITE,"可能死机或丢失数据，请先保存重要内容。");
+    int w=confirm_width(u),waiting=u->confirm_after!=0;
+    button(s,u->left,120,w,44,"取消",2);
+    box(s,u->right-w,120,w,44,9,waiting?SURFACE:color);
+    center(s,u->right-w/2,141,16,waiting?MUTED:BG,waiting?"请先阅读提示":u->prev_mode==M_MANUAL?"确认切换":"确认开启");
+}
+void update_home(Surface s,Screen *u){
+    int off=u->top?0:115;
+    Surface strip={s.data+off*W,W,55};
+    HomeRow r=home_row(u);
+    box(strip,u->left,3,r.test-u->left-1,49,0,BG);
+    home_controls(strip,u);
+}
+static const char *job_note(int state){
+    const char *messages[]={"","处理中","已完成","任务中断","已取消","内存不足","温度或电量保护","频率变动，请重测","译文校验异常","扫词优先，已停止"};
+    return messages[(unsigned)state<=JOB_SCAN?state:JOB_FAILED];
+}
+static void card(Surface s,int x,const char *name,const char *sub,uint32_t tone,int active){
+    box(s,x,40,177,74,11,active?0x20394b:SURFACE);
+    box(s,x+12,54,5,16,2,tone);
+    text(s,x+25,61,18,tone,name);
+    text(s,x+12,91,14,PALE,sub);
+}
+static void tools_page(Surface s,Screen *u){
+    TextState *t=&u->text.data;
+    Boost *b=&u->boost;
+    char v[120],status[120];
+    back(s);text(s,48,18,18,WHITE,"加速工具");
+    button(s,266,3,126,33,u->video.mode?"视频已加速":"视频加速",u->video.mode?1:2);
+    if(b->degrees>=0)snprintf(v,sizeof v,"%d MHz   %d°C",b->mhz,b->degrees);
+    else snprintf(v,sizeof v,"%d MHz",b->mhz);
+    right(s,546,18,16,b->mhz>STOCK_MHZ?GOLD:BLUE,v);
+    int on=b->mode==M_SCAN, fixed=b->mode==M_MANUAL || (!on&&full_rate(b->mhz)),busy=t->state==JOB_WORK;
+    if(on)text(s,162,18,14,MINT,b->mhz==DEFAULT_MHZ?"翻译加速中":"等待扫描");
+    else if(fixed)text(s,162,18,14,GOLD,"全程超频中");
+    card(s,8,b->busy?"切换中":on?"关闭动态超频":"动态超频",on?"抬笔后提频，自动回落":fixed?"切换为抬笔后提频":"抬笔后升至 1.2 GHz",busy?MUTED:on?MINT:BLUE,on);
+    card(s,191,busy&&t->kind==TXT_WARM?"取消预读":"模型预读",
+        busy&&t->kind==TXT_WARM?(t->n?"中译英  2 / 2":"英译中  1 / 2"):"中英双向  ·  可回收",MINT,busy&&t->kind==TXT_WARM);
+    card(s,374,"翻译快测","离线  ·  六条固定句",busy?MUTED:LIME,0);
+    if(t->state==JOB_WORK)snprintf(status,sizeof status,"%s",t->kind==TXT_WARM?"后台预读中，可退出应用":"正在翻译");
+    else if(b->reason && !b->busy)snprintf(status,sizeof status,"%s",why[b->reason]);
+    else if(on && b->scans && b->mhz==DEFAULT_MHZ)snprintf(status,sizeof status,"本次加速中  ·  第 %d 次",b->scans);
+    else if(on && b->scans)snprintf(status,sizeof status,"已加速 %d 次  ·  上次 %.1f s",b->scans,b->last_ms*.001);
+    else if(on)snprintf(status,sizeof status,"等待抬笔  ·  退出应用后仍有效");
+    else if(t->state>=JOB_FAILED)snprintf(status,sizeof status,"上次%s  ·  %s",t->kind==TXT_WARM?"预读":"快测",job_note(t->state));
+    else if(t->kind==TXT_WARM && t->state==JOB_DONE)snprintf(status,sizeof status,"上次预读完成  ·  %d ms",t->elapsed);
+    else snprintf(status,sizeof status,"超频仅本次开机有效");
+    center(s,(u->left+u->right)/2,142,16,MUTED,status);
+}
+static void video_page(Surface s,Screen *u){
+    Video v=u->video;
+    back(s);text(s,48,18,18,WHITE,"视频加速");
+    right(s,546,18,14,PALE,"仅本次开机  ·  下次播放生效");
+    card(s,8,v.mode==0&&!v.error?"原版  ·  当前":"原版","原播放器设置",v.mode==0?LIME:WHITE,v.mode==0);
+    card(s,191,v.mode==1?"均衡  ·  当前":"均衡","兼顾画质和速度",v.mode==1?LIME:MINT,v.mode==1);
+    card(s,374,v.mode==2?"流畅  ·  当前":"流畅","优先速度，细节减少",v.mode==2?LIME:BLUE,v.mode==2);
+    const char *err[]={"","播放器版本不匹配","请先关闭播放器","切换失败，可重启恢复"};
+    const char *note=v.error?err[v.error]:v.mode?"已开启  ·  点原版可关闭":"只对视频播放器生效";
+    center(s,(u->left+u->right)/2,142,16,v.error?BAD:v.mode?MINT:MUTED,note);
+}
+static void text_page(Surface s,Screen *u){
+    TextState *t=&u->text.data;
+    int working=t->state==JOB_WORK;
+    char v[128];
+    back(s);text(s,48,18,18,WHITE,"翻译快测");
+    if(t->rate)snprintf(v,sizeof v,"%d MHz    %d / 6   ·   ms",t->rate,t->n);
+    else strcpy(v,"加载中");
+    text(s,154,18,16,BLUE,v);
+    button(s,440,3,112,33,working?"取消":"重新快测",working?0:1);
+    const char *names[]={"英中 5 词","英中 15 词","英中 30 词","英中 60 词","中英短句","中英长句"};
+    for(int i=0;i<6;i++){
+        int x=8+i/2*183,y=40+i%2*38;
+        box(s,x,y,177,35,9,SURFACE);
+        text(s,x+10,y+17,14,i<4?BLUE:MINT,names[i]);
+        if(i<t->n)snprintf(v,sizeof v,"%d",t->delay[i]);
+        else strcpy(v,i==t->n&&working?"...":"--");
+        right(s,x+164,y+17,16,i<t->n?WHITE:MUTED,v);
+    }
+    if(t->state==JOB_DONE)snprintf(v,sizeof v,"加载 %d / %d ms   ·   译文一致",t->loaded[0],t->loaded[1]);
+    else if(working)snprintf(v,sizeof v,"本地翻译  ·  不计入综合分");
+    else snprintf(v,sizeof v,"%s",job_note(t->state));
+    center(s,(u->left+u->right)/2,142,14,t->state>JOB_DONE?BAD:PALE,v);
+}
+static void progress(Surface s,Screen *u){
+    char b[80];
+    int i=u->idx,total=count(u->run.mask),done=count(u->run.mask&((1<<i)-1));
+    snprintf(b,sizeof b,"正在测试    %d / %d",done+1,total);
+    text(s,16,20,16,WHITE,b);
+    button(s,454,4,97,34,"取消",0);
+    box(s,12,46,536,68,14,SURFACE);
+    text(s,30,72,18,color[i],title[i]);
+    text(s,127,73,14,PALE,spec[i]);
+    if(u->round<0) strcpy(b,"预热中");
+    else snprintf(b,sizeof b,"采样 %d / 5",u->round+1);
+    right(s,527,72,16,LIME,b);
+    int part=done*6+u->round+1;
+    box(s,30,94,498,9,4,TRACK);
+    if(part) box(s,30,94,498*part/(6*total),9,4,color[i]);
+    text(s,u->left,142,14,MUTED,"5 次采样取中位数");
+    snprintf(b,sizeof b,"%.1f s",(now_ns()-u->start)/1e9);
+    right(s,u->right,142,16,WHITE,b);
+}
+static void report(Surface s,Screen *u){
+    Report *r=&u->last;
+    char b[96],v[32];
+    back(s);
+    if(r->mask==ALL || r->mask==3){
+        text(s,47,18,16,WHITE,r->mask==ALL?"综合分":"CPU 分");
+        snprintf(b,sizeof b,"%d",index_of(r,r->mask));
+        text(s,116,17,26,LIME,b);
+    }else text(s,47,18,18,WHITE,"分项成绩");
+    snprintf(b,sizeof b,"%d 项   /   %.2f s",count(r->mask),r->ms/1000.);
+    text(s,220,18,14,PALE,b);
+    button(s,444,3,107,33,"重新测试",1);
+    for(int i=0;i<COUNT;i++){
+        int x=8+i/2*183,y=40+i%2*38;
+        int on=r->mask&(1u<<i);
+        box(s,x,y,177,35,8,on?SURFACE:0x101924);
+        box(s,x+6,y+8,3,20,1,on?color[i]:TRACK);
+        text(s,x+15,y+17,14,on?WHITE:0x607185,title[i]);
+        if(on){
+            fmt(v,r->item[i].median);
+            int w=width(12,unit[i]);
+            right(s,x+165-w,y+17,16,color[i],v);
+            right(s,x+170,y+18,12,PALE,unit[i]);
+        }else right(s,x+165,y+17,14,0x607185,"未测");
+    }
+    int x=u->left+4,span=u->right-u->left;
+    if(u->notice) text(s,x,142,14,BAD,"未能保存");
+    else if(r->mask==ALL){
+        snprintf(b,sizeof b,"CPU 分  %d",index_of(r,3));
+        text(s,x,142,16,LIME,b);
+    }else text(s,x,142,14,MUTED,"点击查看详情");
+    if(span>=300 && r->end_temp>=0 && r->start_temp>=0){
+        snprintf(b,sizeof b,"%.1f°C  -  %.1f°C",r->start_temp/10.,r->end_temp/10.);
+        right(s,u->right-4,142,14,PALE,b);
+    }
+    if(span>460 && r->mask==ALL) center(s,276,142,14,MUTED,"点击查看详情");
+}
+static void detail(Surface s,Screen *u){
+    int i=u->detail;
+    Report *r=&u->last;
+    Result *v=&r->item[i];
+    char b[96],val[32];
+    back(s);
+    text(s,47,18,18,WHITE,title[i]);
+    text(s,144,18,14,PALE,spec[i]);
+    button(s,444,3,107,33,"单项重测",1);
+    box(s,8,40,174,73,11,SURFACE);
+    box(s,188,40,174,73,11,SURFACE);
+    box(s,368,40,183,73,11,SURFACE);
+    for(int j=0;j<2;j++){
+        int x=21+180*j;
+        text(s,x,55,14,PALE,j?"最佳值":"中位数");
+        right(s,x+148,55,12,MUTED,unit[i]);
+        fmt(val,j?v->best:v->median);
+        text(s,x,85,34,j?LIME:color[i],val);
+    }
+    text(s,381,54,14,PALE,"单项分");
+    snprintf(b,sizeof b,"%d",index_of(r,1u<<i));
+    right(s,538,54,18,WHITE,b);
+    if(r->before[i]>0){
+        double delta=(ratio(i,v->median,r->before[i])-1)*100;
+        snprintf(b,sizeof b,"较上次  %+.1f%%",delta);
+        text(s,381,78,14,delta>=0?MINT:GOLD,b);
+    }else text(s,381,78,14,MUTED,"首次测试");
+    text(s,381,99,12,MUTED,u->notice?"保存失败":i==CHASE?"延迟越低越好":"吞吐量越高越好");
+    int x=u->left,span=u->right-u->left;
+    if(span>=430){text(s,x,142,14,MUTED,"5 次采样"); x+=80;span-=80;}
+    for(int j=0;j<N;j++){
+        fmt(val,v->sample[j]);
+        center(s,x+(2*j+1)*span/10,span<280?128+(j%2)*23:142,span<320?12:16,v->sample[j]==v->best?LIME:WHITE,val);
+    }
+}
+static void stress_page(Surface s,Screen *u){
+    Stress *p=&u->stress;
+    char b[96];
+    back(s);
+    text(s,45,18,18,WHITE,"CPU 压测");
+    const char *state[]={"待开始","运行中","已暂停","已结束"};
+    const char *action[]={"开始压测","暂停","继续","重新开始"};
+    text(s,142,18,14,p->state==ACTIVE?LIME:GOLD,state[p->state]);
+    unsigned t=(unsigned)(p->elapsed/1000000000);
+    snprintf(b,sizeof b,"%02u:%02u:%02u",t/3600,t/60%60,t%60);
+    text(s,215,18,16,WHITE,b);
+    button(s,321,3,124,33,action[p->state],1);
+    button(s,451,3,100,33,"结束",p->state==READY || p->state==DONE?3:0);
+    box(s,8,40,250,73,10,SURFACE);
+    box(s,264,40,287,73,10,SURFACE);
+    text(s,19,56,14,PALE,"NEON   /   GFLOPS");
+    double current=p->points?p->rate:p->blocks?p->acc/p->blocks:0;
+    if(current) snprintf(b,sizeof b,"%.2f",current); else strcpy(b,"--");
+    text(s,18,84,26,MINT,b);
+    for(int j=0;j<60;j++){
+        int x=93+j*2;
+        double v=p->history[j];
+        int h=p->high?(int)(v*32/p->high):0;
+        if(h>0) box(s,x,100-h,2,h,0,0x49cfb2);
+        else box(s,x,99,2,1,0,0x49647a);
+    }
+    if(p->temp>=0) snprintf(b,sizeof b,"芯片  %.1f°C",p->temp/10.);
+    else strcpy(b,"温度不可用");
+    text(s,277,60,16,WHITE,b);
+    if(p->peak>=0){
+        snprintf(b,sizeof b,"最高  %.1f°C",p->peak/10.);
+        right(s,538,60,16,GOLD,b);
+    }
+    if(p->elapsed){
+        snprintf(b,sizeof b,"平均  %.2f",p->work/(p->elapsed/1e9));
+        text(s,277,91,16,WHITE,b);
+        snprintf(b,sizeof b,"峰值  %.2f",p->high?p->high:current);
+        right(s,538,91,16,MINT,b);
+    }else text(s,277,91,14,MUTED,"单核持续浮点运算");
+    const char *msg[]={"连续运行   /   75°C 自动暂停","无法读取温度，已暂停","达到 75°C，已暂停","熄屏暂停","后台暂停","扫词优先，已暂停"};
+    const char *label=p->reason?msg[p->reason]:p->state==PAUSED?"已暂停，点继续恢复":p->state==DONE?"压测已结束":msg[0];
+    center(s,(u->left+u->right)/2,142,14,p->reason?GOLD:PALE,label);
+}
+void draw(Surface s,Screen *u){
+    box(s,0,0,W,H,0,BG);
+    switch(u->view){
+    case HOME: home(s,u);break;
+    case FREQ_PICK: frequency_page(s,u);break;
+    case FREQ_CONFIRM: confirmation_page(s,u);break;
+    case RUN: progress(s,u);break;
+    case REPORT: report(s,u);break;
+    case DETAIL: detail(s,u);break;
+    case STRESS: stress_page(s,u);break;
+    case TOOLS: tools_page(s,u);break;
+    case TEXT_TEST: text_page(s,u);break;
+    case VIDEO_SETUP: video_page(s,u);break;
+    }
+    if(u->top){
+        // Rotate 170 rows by 55 using five cycles and a single scanline.
+        uint32_t row[W];
+        for(int start=0;start<5;start++){
+            int i=start;
+            memcpy(row,s.data+i*W,sizeof row);
+            for(;;){
+                int nextrow=(i+115)%H;
+                if(nextrow==start)break;
+                memcpy(s.data+i*W,s.data+nextrow*W,sizeof row);
+                i=nextrow;
+            }
+            memcpy(s.data+i*W,row,sizeof row);
+        }
+    }
+}

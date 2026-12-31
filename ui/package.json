@@ -1,0 +1,10 @@
+{
+  "name": "极速跑分",
+  "appid": "8001797697600226",
+  "version": "1.6.2",
+  "icon": "app_icon.png",
+  "quickjs": { "version": "20200705", "bigNum": false },
+  "single-js-bundle": true,
+  "dependencies": {}
+}
+

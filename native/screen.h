@@ -1,0 +1,42 @@
+#pragma once
+#include "bench.h"
+#include "draw.h"
+#include "boost.h"
+#include "textwork.h"
+#include "penkey.h"
+#include "video.h"
+enum { HOME, RUN, REPORT, DETAIL, STRESS, TOOLS, TEXT_TEST, VIDEO_SETUP, FREQ_PICK, FREQ_CONFIRM };
+enum { READY, ACTIVE, PAUSED, DONE };
+typedef struct {
+    int state,reason,temp,peak,blocks,points;
+    uint64_t elapsed;
+    double acc,work,rate,high,history[60];
+} Stress;
+typedef struct {
+    unsigned signature,mask,ms;
+    int start_temp,end_temp;
+    Result item[COUNT];
+    double before[COUNT];
+} Report;
+typedef struct {
+    int view,selection,idx,round,detail,notice;
+    int top,left,right;
+    int choice,edit,from,prev_mode,prev_mhz;
+    uint64_t confirm_after;
+    Stress stress;
+    PenWatch watch;
+    Video video;
+    Boost boost;
+    TextJob text;
+    int run_mhz;
+    Kernel job;
+    Report last,run;
+    uint64_t start;
+} Screen;
+void open_screen(Screen *u);
+void stop(Screen *u);
+void step(Screen *u);
+int tap(Screen *u,int x,int y);
+int confirm_tick(Screen *u);
+void draw(Surface s,Screen *u);
+void update_home(Surface s,Screen *u);

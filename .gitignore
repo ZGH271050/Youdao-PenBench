@@ -1,0 +1,8 @@
+/build/
+/out/
+/ui/.falcon*/
+/ui/libs/
+/ui/assets/
+/ui/*.amr
+**/__pycache__/
+*.local
