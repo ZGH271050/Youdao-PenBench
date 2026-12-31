@@ -12,7 +12,7 @@ static JSValue render(JSContext *ctx, JSValueConst self,int argc,JSValueConst *a
     if(!data || n<W*H*4) return JS_ThrowTypeError(ctx,"expected 560x170 buffer");
     if(cmd==3) open_screen(&ui);
     if(cmd==1 && tap(&ui,x,y)) return JS_NewInt32(ctx,1);
-    if(ui.view==HOME || ui.view==TOOLS || ui.view==TEXT_TEST || ui.view==FREQ_PICK || ui.view==FREQ_CONFIRM){
+    if(ui.view==HOME || ui.view==TOOLS || ui.view==TEXT_TEST || ui.view==FREQ_PICK || ui.view==VOLT_PICK || ui.view==FREQ_CONFIRM){
         Boost before=ui.boost;
         TextState job=ui.text.data;
         if(cmd!=3)boost_refresh(&ui.boost);

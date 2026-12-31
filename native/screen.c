@@ -118,7 +118,7 @@ static void load_slice(Screen *u){
     if(p->blocks==0 && !check_stress(p))pen_close(&u->watch);
 }
 void stop(Screen *u){
-    u->confirm_after=0;u->edit=0;
+    u->confirm_after=0;u->confirm_target=0;u->edit=u->edit_mv=u->draft_mv=0;
     pen_close(&u->watch);
     finish(&u->job);
     if(u->view==TEXT_TEST)text_stop(&u->text);
@@ -131,7 +131,7 @@ void stop(Screen *u){
 void open_screen(Screen *u){
     stop(u);
     layout(u);
-    u->choice=boost_preference();
+    u->choice=boost_preference(&u->choice_mv);
     boost_refresh(&u->boost);
     u->selection=ALL;
     u->notice=0;
@@ -210,26 +210,33 @@ static int target_mhz(const Screen *u){
     if(b->mode==M_MANUAL && !b->busy && full_rate(b->mhz))return b->mhz;
     return full_rate(u->choice)?u->choice:DEFAULT_MHZ;
 }
-static void save_choice(Screen *u,int mhz){
-    if(mhz==u->choice)return;
-    if(boost_save(mhz))u->choice=mhz;
+static int target_mv(const Screen *u){
+    const Boost *b=&u->boost;
+    if(b->mode==M_MANUAL && !b->busy && valid_mv(b->mv))return b->mv;
+    return valid_mv(u->choice_mv)?u->choice_mv:DEFAULT_MV;
+}
+static void save_choice(Screen *u,int mhz,int mv){
+    if(mhz==u->choice && mv==u->choice_mv)return;
+    if(boost_save(mhz,mv)){u->choice=mhz;u->choice_mv=mv;}
     else u->notice=8;
 }
-static void apply_full(Screen *u,int mhz,int confirmed){
-    if(!full_rate(mhz))return;
+static void apply_full(Screen *u,int mhz,int mv,int confirmed){
+    if(!confirm_pair(mhz,mv))return;
     text_refresh(&u->text);
     if(u->text.data.state==JOB_WORK){u->view=HOME;u->notice=6;return;}
-    if(mhz>DEFAULT_MHZ && !confirmed){
+    if(needs_confirm(mhz,mv) && !confirmed){
         u->from=u->view;
         u->prev_mode=u->boost.mode;
         u->prev_mhz=u->boost.mhz;
-        u->edit=mhz;
+        u->prev_mv=u->boost.mv;
+        u->edit=mhz;u->edit_mv=mv;
+        u->confirm_target=confirm_pair(mhz,mv);
         u->view=FREQ_CONFIRM;
-        u->confirm_after=now_ns()+650000000ull;
+        u->confirm_after=now_ns()+(mv>DEFAULT_MV || mhz>=1400?1200000000ull:650000000ull);
         return;
     }
     u->view=HOME;
-    if(boost_request(&u->boost,M_MANUAL,mhz,confirmed))save_choice(u,mhz);
+    if(boost_request(&u->boost,M_MANUAL,mhz,mv,confirmed))save_choice(u,mhz,mv);
     else if(!u->boost.reason)u->notice=9;
 }
 static void mode_tap(Screen *u,int mode){
@@ -237,13 +244,13 @@ static void mode_tap(Screen *u,int mode){
     if(u->boost.busy)return;
     // The button is always a stop when this mode is already enabled.
     // A lost worker with a known clock can only be restored.
-    if(u->boost.mode==mode || (mode==M_MANUAL && u->boost.mode==M_OFF && full_rate(u->boost.mhz))){
-        if(!boost_request(&u->boost,M_OFF,STOCK_MHZ,0) && !u->boost.reason)u->notice=9;
+    if(u->boost.mode==mode || (mode==M_MANUAL && u->boost.orphan)){
+        if(!boost_request(&u->boost,M_OFF,STOCK_MHZ,DEFAULT_MV,0) && !u->boost.reason)u->notice=9;
         return;
     }
     if(u->text.data.state==JOB_WORK){u->notice=6;return;}
-    if(mode==M_MANUAL)apply_full(u,target_mhz(u),0);
-    else if(!boost_request(&u->boost,M_SCAN,DEFAULT_MHZ,0) && !u->boost.reason)u->notice=9;
+    if(mode==M_MANUAL)apply_full(u,target_mhz(u),target_mv(u),0);
+    else if(!boost_request(&u->boost,M_SCAN,DEFAULT_MHZ,DEFAULT_MV,0) && !u->boost.reason)u->notice=9;
 }
 enum { CHIP_X=10, CHIP_Y=40, CHIP_DX=68, CHIP_DY=39, CHIP_W=64, CHIP_H=35, COLS=8 };
 static int chip_at(int x,int y){
@@ -252,37 +259,59 @@ static int chip_at(int x,int y){
        x%CHIP_DX>=CHIP_W || y%CHIP_DY>=CHIP_H)return -1;
     return x/CHIP_DX+COLS*(y/CHIP_DY);
 }
-static int save_width(const Screen *u){return u->right-u->left<400?112:144;}
+enum { VOLT_X=10, VOLT_DX=91, VOLT_W=85, VOLT_Y=42, VOLT_H=47 };
+static int save_width(const Screen *u){return u->right-u->left<400?88:130;}
+static int volt_width(const Screen *u){return u->right-u->left<400?99:148;}
+static int volt_left(const Screen *u){return u->right-save_width(u)-6-volt_width(u);}
 static int confirm_width(const Screen *u){return (u->right-u->left-10)/2;}
 static void freq_tap(Screen *u,int x,int y){
     int back=y<39 && x<48;
     int bottom=y>=120 && y<164 && x>=u->left && x<u->right;
+    if(u->view==VOLT_PICK){
+        if(back || (bottom && x<u->left+confirm_width(u))){u->view=FREQ_PICK;return;}
+        if(x>=187 && x<321 && y>=3 && y<36){u->draft_mv=DEFAULT_MV;return;}
+        int dx=x-VOLT_X;
+        if(dx>=0 && dx<MV_COUNT*VOLT_DX && dx%VOLT_DX<VOLT_W && y>=VOLT_Y && y<VOLT_Y+VOLT_H){
+            u->draft_mv=DEFAULT_MV+dx/VOLT_DX*MV_STEP;return;
+        }
+        if(bottom && x>=u->right-confirm_width(u) && valid_mv(u->draft_mv)){
+            u->edit_mv=u->draft_mv;u->view=FREQ_PICK;
+        }
+        return;
+    }
     if(u->view==FREQ_CONFIRM){
         if(back || (bottom && x<u->left+confirm_width(u))){
-            u->view=u->from;u->confirm_after=0;
+            u->view=u->from;u->confirm_after=0;u->confirm_target=0;
             return;
         }
         if(!bottom || x<u->right-confirm_width(u) || u->confirm_after)return;
         boost_refresh(&u->boost);
-        if(u->boost.busy || u->boost.mode!=u->prev_mode ||
+        int pair=u->confirm_target;u->confirm_target=0;
+        if(!pair || pair!=confirm_pair(u->edit,u->edit_mv) || u->boost.orphan ||
+           u->boost.busy || u->boost.mode!=u->prev_mode || u->boost.mv!=u->prev_mv ||
            (u->prev_mode!=M_SCAN && u->boost.mhz!=u->prev_mhz)){
             u->view=HOME;u->notice=9;return;
         }
-        apply_full(u,u->edit,u->edit);
+        apply_full(u,u->edit,u->edit_mv,pair);
         return;
     }
     if(back){u->view=HOME;return;}
     int index=chip_at(x,y);
     if(index>=0){u->edit=full_rates[index].mhz;return;}
-    if(x>=187 && x<321 && y>=3 && y<36){u->edit=DEFAULT_MHZ;return;}
-    if(!bottom || x<u->right-save_width(u) || u->boost.busy || !full_rate(u->edit))return;
+    if(x>=187 && x<321 && y>=3 && y<36){u->edit=DEFAULT_MHZ;u->edit_mv=DEFAULT_MV;return;}
+    if(bottom && x>=volt_left(u) && x<volt_left(u)+volt_width(u) && !u->boost.busy){
+        u->draft_mv=u->edit_mv;u->view=VOLT_PICK;return;
+    }
+    if(!bottom || x<u->right-save_width(u) || u->boost.busy || !confirm_pair(u->edit,u->edit_mv))return;
     int was_full=u->boost.mode==M_MANUAL;
+    int old_mhz=u->boost.mhz,old_mv=u->boost.mv;
     boost_refresh(&u->boost);
-    if(u->boost.busy || was_full!=(u->boost.mode==M_MANUAL)){
+    if(u->boost.busy || u->boost.orphan || was_full!=(u->boost.mode==M_MANUAL) ||
+       (was_full && (old_mhz!=u->boost.mhz || old_mv!=u->boost.mv))){
         u->view=HOME;u->notice=9;return;
     }
-    if(was_full && u->edit!=u->boost.mhz)apply_full(u,u->edit,0);
-    else{save_choice(u,u->edit);u->view=HOME;}
+    if(was_full && (u->edit!=u->boost.mhz || u->edit_mv!=u->boost.mv))apply_full(u,u->edit,u->edit_mv,0);
+    else{save_choice(u,u->edit,u->edit_mv);u->view=HOME;}
 }
 // Repaint once when the second button becomes available. Discard a pending
 // confirmation when the application is hidden or the user backs out.
@@ -294,7 +323,7 @@ int confirm_tick(Screen *u){
 int tap(Screen *u,int x,int y){
     if((unsigned)x>=W || (unsigned)y>=H) return 0;
     if(u->top) y=(y+115)%170;
-    if(u->view==FREQ_PICK || u->view==FREQ_CONFIRM){freq_tap(u,x,y);return 0;}
+    if(u->view==FREQ_PICK || u->view==VOLT_PICK || u->view==FREQ_CONFIRM){freq_tap(u,x,y);return 0;}
     int i=cell(x,y);
     if(u->view==RUN){
         if(x>=450 && y<50) stop(u);
@@ -370,7 +399,7 @@ int tap(Screen *u,int x,int y){
             if(x<r.full+r.full_w)mode_tap(u,M_MANUAL);
             else if(x>=r.choose && x<r.choose+r.choose_w && !u->boost.busy){
                 boost_refresh(&u->boost);
-                if(!u->boost.busy){u->edit=target_mhz(u);u->view=FREQ_PICK;}
+                if(!u->boost.busy && !u->boost.orphan){u->edit=target_mhz(u);u->edit_mv=target_mv(u);u->view=FREQ_PICK;}
             }
             else if(x>=r.dynamic && x<r.dynamic+r.dyn_w)mode_tap(u,M_SCAN);
             else if(x>=r.test)begin(u,u->selection);
@@ -441,9 +470,9 @@ static void home(Surface s,Screen *u){
 }
 // Both choices are visible on the home page. The active mode and the
 // observed frequency are separate: a dynamic worker can be at 1000 MHz.
-static void clock_card(Surface s,int x,int w,const Boost *b,int mode,int mhz,const char *note){
+static void clock_card(Surface s,int x,int w,const Boost *b,int mode,int mhz,int mv,const char *note){
     int full=mode==M_MANUAL;
-    int orphan=full && b->mode==M_OFF && full_rate(b->mhz);
+    int orphan=full && b->orphan;
     int on=b->mode==mode || orphan;
     int pending=b->busy && (b->target==mode || (b->target==M_OFF && on));
     uint32_t accent=full?GOLD:MINT;
@@ -452,6 +481,10 @@ static void clock_card(Surface s,int x,int w,const Boost *b,int mode,int mhz,con
     const char *name=full?"全程超频":"动态超频";
     char value[48];
     snprintf(value,sizeof value,"%.3f GHz",mhz/1000.);
+    if(full && mv>DEFAULT_MV){
+        snprintf(value,sizeof value,"%.3fG · %dmV",mhz/1000.,mv);
+        if(width(12,value)>w-2)snprintf(value,sizeof value,"%.3f %.2fV",mhz/1000.,mv/1000.);
+    }
     const char *desc=full?value:on?(b->mhz==DEFAULT_MHZ?"已开  加速中":"已开  待抬笔"):"抬笔后提频";
     if(pending)desc="切换中";
     else if(!b->mhz && !b->guarded)desc="不可用";
@@ -468,7 +501,7 @@ static void clock_card(Surface s,int x,int w,const Boost *b,int mode,int mhz,con
     }
     if(!wide && !full && width(12,desc)>w-2)desc=on?(b->mhz==DEFAULT_MHZ?"加速中":"待抬笔"):"抬笔提频";
     if(note && width(12,note)>w-2)note=b->reason==B_RECOVER?"请重启":"操作失败";
-    uint32_t fg=note?BAD:pending?MUTED:full && mhz==LAST_MHZ?BAD:on?accent:full && mhz>DEFAULT_MHZ?GOLD:PALE;
+    uint32_t fg=note?BAD:pending?MUTED:full && (mhz>=1400 || mv>DEFAULT_MV)?BAD:on?accent:full && mhz>DEFAULT_MHZ?GOLD:PALE;
     center(s,mid,36,12,fg,note?note:desc);
 }
 static void home_controls(Surface target,Screen *u){
@@ -478,7 +511,7 @@ static void home_controls(Surface target,Screen *u){
     const Boost *oc=&u->boost;
     const char *msg[]={"","温度高","超时","内存不足","未能保存","频率变动","任务未完成","扫词优先","选频保存失败","状态已变"};
     const char *note=u->notice?msg[u->notice]:(oc->reason && !oc->busy?why[oc->reason]:NULL);
-    clock_card(s,r.full,r.full_w,oc,M_MANUAL,target_mhz(u),note);
+    clock_card(s,r.full,r.full_w,oc,M_MANUAL,target_mhz(u),target_mv(u),note);
     box(s,r.choose,5,r.choose_w,44,9,0x233c58);
     int cx=r.choose+r.choose_w/2;
     uint32_t ic=oc->busy?MUTED:BLUE;
@@ -488,7 +521,7 @@ static void home_controls(Surface target,Screen *u){
         dot(s,cx+(n?-4:4),y,2.8f,ic);
     }
     center(s,cx,36,12,ic,"选频");
-    clock_card(s,r.dynamic,r.dyn_w,oc,M_SCAN,DEFAULT_MHZ,NULL);
+    clock_card(s,r.dynamic,r.dyn_w,oc,M_SCAN,DEFAULT_MHZ,DEFAULT_MV,NULL);
     int mid=r.tools+r.tool_w/2,wide=r.tool_w>=90;
     box(s,r.tools,5,r.tool_w,44,10,0x203448);
     center(s,mid-(wide?5:0),18,wide?16:14,BLUE,"加速工具");
@@ -505,14 +538,15 @@ static void home_controls(Surface target,Screen *u){
     center(s,mid,36,12,oc->mhz>STOCK_MHZ?GOLD:PALE,v);
 }
 static uint32_t rate_color(int mhz){
-    return mhz==LAST_MHZ?BAD:mhz>DEFAULT_MHZ?GOLD:mhz==DEFAULT_MHZ?MINT:BLUE;
+    return mhz>=1400?BAD:mhz>DEFAULT_MHZ?GOLD:mhz==DEFAULT_MHZ?MINT:BLUE;
 }
-static void frequency_header(Surface s,const Screen *u,int confirm){
+static void frequency_header(Surface s,const Screen *u){
+    int confirm=u->view==FREQ_CONFIRM,volt=u->view==VOLT_PICK;
     back(s);
-    text(s,46,18,18,WHITE,confirm?"确认全程超频":"全程选频");
+    text(s,46,18,18,WHITE,confirm?"确认全程超频":volt?"DCDC2 电压":"全程选频");
     if(!confirm){
-        text(s,126,19,14,MUTED,"GHz");
-        button(s,187,3,134,33,"默认 1.200",2);
+        if(!volt)text(s,126,19,14,MUTED,"GHz");
+        button(s,187,3,134,33,volt?"恢复原压":"重置频率电压",2);
     }else{
         char stops[64];
         snprintf(stops,sizeof stops,"CPU %d°C  ·  电池 %d°C",OC_SOC_C,OC_BAT_C);
@@ -521,13 +555,31 @@ static void frequency_header(Surface s,const Screen *u,int confirm){
     char live[72];
     const Boost *b=&u->boost;
     if(b->busy)strcpy(live,"切换中");
-    else if(!b->mhz)strcpy(live,"当前频率不可用");
-    else if(b->degrees>=0)snprintf(live,sizeof live,"当前 %.3f GHz  ·  %d°C",b->mhz/1000.,b->degrees);
-    else snprintf(live,sizeof live,"当前 %.3f GHz",b->mhz/1000.);
-    right(s,548,18,16,PALE,live);
+    else if(!b->mhz || !valid_mv(b->mv))strcpy(live,"频率或电压不可用");
+    else snprintf(live,sizeof live,"当前 %.3f GHz  ·  %.3f V",b->mhz/1000.,b->mv/1000.);
+    right(s,548,18,14,b->mv>DEFAULT_MV?GOLD:PALE,live);
+}
+static void voltage_page(Surface s,Screen *u){
+    frequency_header(s,u);
+    char str[72];
+    for(int i=0;i<MV_COUNT;i++){
+        int mv=DEFAULT_MV+i*MV_STEP,x=VOLT_X+i*VOLT_DX,chosen=mv==u->draft_mv;
+        uint32_t c=i==0?MINT:i==MV_COUNT-1?BAD:GOLD;
+        box(s,x,VOLT_Y,VOLT_W,VOLT_H,9,chosen?c:mix(BG,c,36));
+        snprintf(str,sizeof str,"%.3f V",mv/1000.);
+        center(s,x+VOLT_W/2,VOLT_Y+14,16,chosen?BG:WHITE,str);
+        if(i)snprintf(str,sizeof str,"+%d mV",mv-DEFAULT_MV);
+        else strcpy(str,"原压");
+        center(s,x+VOLT_W/2,VOLT_Y+33,12,chosen?BG:c,str);
+    }
+    center(s,280,103,14,PALE,"只用于全程超频  ·  可能共用供电，加压可能损坏硬件");
+    int w=confirm_width(u);
+    button(s,u->left,120,w,44,"取消",2);
+    snprintf(str,sizeof str,"选定 %.3f V",u->draft_mv/1000.);
+    button(s,u->right-w,120,w,44,str,1);
 }
 static void frequency_page(Surface s,Screen *u){
-    frequency_header(s,u,0);
+    frequency_header(s,u);
     char str[80];
     for(int i=0;i<RATE_COUNT;i++){
         int x=CHIP_X+i%COLS*CHIP_DX,y=CHIP_Y+i/COLS*CHIP_DY;
@@ -540,31 +592,49 @@ static void frequency_page(Surface s,Screen *u){
     int w=save_width(u),x=u->left+4,compact=u->right-u->left<400;
     int full=u->boost.mode==M_MANUAL;
     uint32_t accent=rate_color(u->edit);
-    snprintf(str,sizeof str,"%.3f GHz   +%g%%",u->edit/1000.,(u->edit-STOCK_MHZ)/10.);
+    if(compact)snprintf(str,sizeof str,"%.3f GHz",u->edit/1000.);
+    else snprintf(str,sizeof str,"%.3f GHz   +%g%%",u->edit/1000.,(u->edit-STOCK_MHZ)/10.);
     text(s,x,130,compact?14:16,accent,str);
-    const char *hint=u->edit==LAST_MHZ?"测试机曾重启，需确认":
-        u->edit>DEFAULT_MHZ?"仅经短测，启用需确认":
-        full?"切换前先恢复原频":u->boost.mode==M_SCAN?"动态仍为 1.200 GHz":"只保存目标，不会开启";
-    text(s,x,153,compact?12:14,u->edit==LAST_MHZ?BAD:PALE,hint);
-    int unchanged=full && u->boost.mhz==u->edit;
+    int raised=u->edit_mv>DEFAULT_MV,confirm=needs_confirm(u->edit,u->edit_mv);
+    int reset_risk=(u->edit==1400 || u->edit==1425) && !raised;
+    const char *hint=reset_risk?"原压曾重启":u->edit>1425 && !raised?"原压未验证":
+        raised?(compact?"加压需确认":"加压需确认，退出应用仍保持"):
+        confirm?"高档需确认":full?"切换先降频":u->boost.mode==M_SCAN?"动态仍为原压":"只保存，不开启";
+    text(s,x,153,compact?12:14,raised || u->edit>=1400?BAD:PALE,hint);
+    int vw=volt_width(u),vx=volt_left(u);
+    box(s,vx,120,vw,44,9,raised?0x41292a:0x233c58);
+    snprintf(str,sizeof str,"电压 %.3f V",u->edit_mv/1000.);
+    center(s,vx+vw/2-(compact?0:6),141,compact?14:16,raised?BAD:BLUE,str);
+    if(!compact){
+        line(s,vx+vw-18,137,vx+vw-14,141,2,raised?BAD:BLUE);
+        line(s,vx+vw-14,141,vx+vw-18,145,2,raised?BAD:BLUE);
+    }
+    int unchanged=full && u->boost.mhz==u->edit && u->boost.mv==u->edit_mv;
     const char *label=u->boost.busy?"切换中":unchanged?"返回首页":full?
-        (u->edit>DEFAULT_MHZ?"下一步":"应用频率"):"保存频率";
+        (confirm?"下一步":"应用设置"):"保存设置";
     button(s,u->right-w,120,w,44,label,u->boost.busy?3:1);
 }
 static void confirmation_page(Surface s,Screen *u){
-    frequency_header(s,u,1);
-    uint32_t color=rate_color(u->edit);
+    frequency_header(s,u);
+    int raised=u->edit_mv>DEFAULT_MV;
+    uint32_t color=raised?BAD:rate_color(u->edit);
     box(s,8,40,544,74,11,mix(BG,color,26));
-    char mhz[16];snprintf(mhz,sizeof mhz,"%.3f",u->edit/1000.);
-    text(s,24,75,34,color,mhz);
-    text(s,125,80,18,color,"GHz");
-    box(s,184,54,2,46,1,mix(BG,color,100));
-    text(s,201,62,18,color,u->edit==LAST_MHZ?"测试机在此档曾重启":"此档仅通过短测，长期稳定性未知");
-    text(s,201,91,16,WHITE,"可能死机或丢失数据，请先保存重要内容。");
+    char value[48];snprintf(value,sizeof value,"%.3f",u->edit/1000.);
+    text(s,22,61,26,color,value);text(s,99,63,16,color,"GHz");
+    snprintf(value,sizeof value,"%.3f V  +%d mV",u->edit_mv/1000.,u->edit_mv-DEFAULT_MV);
+    if(!raised)strcpy(value,"0.900 V  原压");
+    center(s,85,94,14,WHITE,value);
+    box(s,163,51,2,52,1,mix(BG,color,100));
+    const char *risk=raised?"DCDC2 可能共用，加压可能损坏硬件":
+        (u->edit==1400 || u->edit==1425)?"测试机原压此档曾重启":
+        u->edit>1425?"未验证此档原压运行":"长期稳定性未知";
+    text(s,180,54,16,color,risk);
+    text(s,180,78,14,WHITE,"可能死机或丢失数据，请先保存重要内容。");
+    text(s,180,100,14,PALE,"退出应用仍保持，关闭或重启后恢复。");
     int w=confirm_width(u),waiting=u->confirm_after!=0;
     button(s,u->left,120,w,44,"取消",2);
     box(s,u->right-w,120,w,44,9,waiting?SURFACE:color);
-    center(s,u->right-w/2,141,16,waiting?MUTED:BG,waiting?"请先阅读提示":u->prev_mode==M_MANUAL?"确认切换":"确认开启");
+    center(s,u->right-w/2,141,16,waiting?MUTED:BG,waiting?"请先阅读提示":raised?"确认加压":u->prev_mode==M_MANUAL?"确认切换":"确认开启");
 }
 void update_home(Surface s,Screen *u){
     int off=u->top?0:115;
@@ -782,6 +852,7 @@ void draw(Surface s,Screen *u){
     switch(u->view){
     case HOME: home(s,u);break;
     case FREQ_PICK: frequency_page(s,u);break;
+    case VOLT_PICK: voltage_page(s,u);break;
     case FREQ_CONFIRM: confirmation_page(s,u);break;
     case RUN: progress(s,u);break;
     case REPORT: report(s,u);break;

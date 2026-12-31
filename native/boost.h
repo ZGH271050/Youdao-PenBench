@@ -1,31 +1,53 @@
 #pragma once
 #include "rates.h"
-// Application stop temperatures, in degrees Celsius. Do not program the PMIC.
+#include <stdio.h>
+// Application stop temperatures. System thermal and charger limits are independent.
 enum { OC_SOC_C=75, OC_BAT_C=45 };
 enum { B_OK, B_UNSUPPORTED, B_HOT, B_SENSOR, B_COOLING, B_POWER, B_FAIL, B_RECOVER, B_REMOVED, B_INTERRUPTED, B_NO_KEY, B_BATTERY, B_RATE, B_PLL, B_PATH, B_LAST=B_PATH };
 enum { M_OFF, M_MANUAL, M_SCAN };
-// Preserve 1..3 for 1.5. Other commands encode a checked table index.
-// A damaged command must stop the session, never select another target.
+// New tag prevents 1.6.x grid indices from being used as 1.7.x pair indices.
+// A single word carries both indices and the complemented byte.
 enum { CMD_STOP=1, CMD_FULL, CMD_DYNAMIC };
-static inline int full_command(int mhz,int confirmed){
-    if(!allowed_full(mhz,confirmed))return 0;
-    if(mhz==DEFAULT_MHZ)return CMD_FULL;
-    int i=(int)(full_rate(mhz)-full_rates);
-    return (mhz>DEFAULT_MHZ?0x46480000:0x464c0000)|(i<<8)|(i^255);
+_Static_assert(RATE_COUNT*MV_COUNT<=256,"pair encoding");
+static inline int full_command(int mhz,int mv,int confirmed){
+    if(!allowed_full(mhz,mv,confirmed))return 0;
+    if(mhz==DEFAULT_MHZ && mv==DEFAULT_MV)return CMD_FULL;
+    int i=(int)(full_rate(mhz)-full_rates)+RATE_COUNT*((mv-DEFAULT_MV)/MV_STEP);
+    return 0x50470000|(i<<8)|(i^255);
 }
-static inline int command_mhz(int command){
-    if(command==CMD_FULL)return DEFAULT_MHZ;
+static inline int command_mhz(int command,int *mv){
+    if(command==CMD_FULL){*mv=DEFAULT_MV;return DEFAULT_MHZ;}
     int i=((unsigned)command>>8)&255;
-    if(i>=RATE_COUNT)return 0;
-    int mhz=full_rates[i].mhz;
-    return full_command(mhz,mhz)==command?mhz:0;
+    if(i>=RATE_COUNT*MV_COUNT)return 0;
+    int mhz=full_rates[i%RATE_COUNT].mhz,v=DEFAULT_MV+(i/RATE_COUNT)*MV_STEP;
+    if(full_command(mhz,v,confirm_pair(mhz,v))!=command)return 0;
+    *mv=v;return mhz;
 }
 static inline int handoff(int automatic,int command){
-    return command_mhz(command)?M_MANUAL:!automatic && command==CMD_DYNAMIC?M_SCAN:M_OFF;
+    int mv;
+    return command_mhz(command,&mv)?M_MANUAL:!automatic && command==CMD_DYNAMIC?M_SCAN:M_OFF;
 }
-typedef struct {int mhz, reason, busy, guarded, degrees, mode, scans, last_ms, target;} Boost;
+// The executable accepts only exact strings generated from the fixed tables.
+// There is no free-form voltage, hardware address, or shell input.
+enum { ACTION_SIZE=36 };
+static inline const char *full_launch(char name[ACTION_SIZE],int mhz,int mv){
+    const FullRate *r=full_rate(mhz);
+    if(!r || !valid_mv(mv))return NULL;
+    if(mv==DEFAULT_MV)return r->action;
+    snprintf(name,ACTION_SIZE,"confirmed-%d-%dmV",mhz,mv);
+    return name;
+}
+static inline const FullRate *launch_pair(const char *action,int *mv){
+    const FullRate *r=full_action(action);
+    if(r){*mv=DEFAULT_MV;return r;}
+    char name[ACTION_SIZE];
+    for(int i=0;i<RATE_COUNT;i++)for(int v=DEFAULT_MV+MV_STEP;v<=LAST_MV;v+=MV_STEP)
+        if(!strcmp(action,full_launch(name,full_rates[i].mhz,v))){*mv=v;return full_rates+i;}
+    return NULL;
+}
+typedef struct {int mhz, reason, busy, guarded, degrees, mode, scans, last_ms, target, mv, orphan;} Boost;
 void boost_refresh(Boost *b);
-int boost_request(Boost *b,int next,int mhz,int confirmed);
-int boost_preference(void);
-int boost_save(int mhz);
+int boost_request(Boost *b,int next,int mhz,int mv,int confirmed);
+int boost_preference(int *mv);
+int boost_save(int mhz,int mv);
 int asset_launch(const char *name,const char *action);

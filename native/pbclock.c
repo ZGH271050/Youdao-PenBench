@@ -10,7 +10,8 @@
 static volatile sig_atomic_t cancel;
 // Set by the guardian, before forking each new worker. Both sides restore
 // only the PLL value owned by that worker. Dynamic mode always uses 1200.
-static const FullRate *goal=&full_rates[(DEFAULT_MHZ-STOCK_MHZ)/STEP_MHZ-1];
+static const FullRate *goal=&full_rates[DEFAULT_SLOT];
+static int goal_mv=DEFAULT_MV,expected_mv=DEFAULT_MV;
 static void interrupt(int sig){cancel=sig;}
 static int number(const char *path){
     FILE *f=fopen(path,"r"); if(!f) return -1;
@@ -29,20 +30,32 @@ static int protect(int soc,int bat,int cooling,int enabled,int supply){
     // SoC is in millidegrees. Battery uses centidegrees and a separate limit.
     if(soc>=OC_SOC_C*1000 || bat>=OC_BAT_C*100) return B_HOT;
     if(cooling || !enabled) return B_COOLING;
-    if(supply!=900000) return B_POWER;
+    if(!valid_mv(expected_mv) || supply!=expected_mv*1000) return B_POWER;
     return B_OK;
 }
+#if !defined(MOCK_CLOCK) || defined(SESSION_TEST)
+#include "rail.h"
+static int rail_clock_safe(void){
+    // If thermal throttling changed the divider, leave it untouched. The
+    // stock source must be selected and locked before releasing the rail.
+    uint32_t div=rd(DIV0);
+    return rd(MPLL)==STOCK && rd(SELECT)==0xfffffeff && !rd(BYPASS) &&
+        rd(STATUS)==0x70000 && standby() && (div==0x10009 || div==0x20009);
+}
+#endif
 #ifndef MOCK_CLOCK
+#include "rail_sysfs.h"
 static int health(void){
     char mode[16]={0};
     int fd=open("/sys/class/thermal/thermal_zone0/mode",O_RDONLY);
     if(fd<0) return B_SENSOR;
     int n=read(fd,mode,sizeof mode-1);close(fd);
-    if(goal->mhz>DEFAULT_MHZ && !battery_readable())return B_BATTERY;
+    if((goal->mhz>DEFAULT_MHZ || goal_mv>DEFAULT_MV) && !battery_readable())return B_BATTERY;
+    if(expected_mv>DEFAULT_MV && (goal_mv!=expected_mv || !taken_rail(expected_mv)))return B_POWER;
     return protect(number("/sys/class/thermal/thermal_zone0/temp"),
         number("/sys/class/thermal/thermal_zone1/temp"),
         number("/sys/class/thermal/cooling_device0/cur_state"),
-        n>0 && !strcmp(mode,"enabled\n"),number("/sys/class/regulator/regulator.2/microvolts"));
+        n>0 && !strcmp(mode,"enabled\n"),number(DCDC2_ROOT "microvolts"));
 }
 static uint64_t ns(void){
     struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);
@@ -163,7 +176,34 @@ static int enable(void){
 }
 #if !defined(MOCK_CLOCK) || defined(SESSION_TEST)
 static int state=-1;
+// Three shared words: clock dirty, owned voltage (mV), monitor progress.
 static volatile int *in_switch;
+_Static_assert(20+sizeof detail==CLAIM_OFFSET,"control layout");
+static int claim_write(int active){
+    int mv=0,cmd=full_command(goal->mhz,goal_mv,confirm_pair(goal->mhz,goal_mv));
+    if(!cmd || goal_mv<=DEFAULT_MV)return 0;
+    uint32_t words[2]={0};
+    if(active){words[0]=(uint32_t)cmd;words[1]=words[0]^0x56434c37u;}
+    if(pwrite(state,words,sizeof words,CLAIM_OFFSET)!=sizeof words)return 0;
+    int seen=read_claim(state,&mv);
+    return active?(seen==goal->mhz && mv==goal_mv):seen==0;
+}
+static int undo(void){
+    int rc=*in_switch?restore():B_OK;
+    if(in_switch[1]){
+        if(!rail_clock_safe() || in_switch[1]!=goal_mv)return B_RECOVER;
+        int ok=0;
+        for(int i=0;i<3 && !ok;i++){
+            if(i)usleep(10000);
+            ok=release_rail(goal_mv);
+        }
+        if(!ok || !claim_write(0))return B_RECOVER;
+        in_switch[1]=0;
+    }
+    expected_mv=DEFAULT_MV;
+    if(!rc || (rc==B_COOLING && rail_clock_safe()))*in_switch=0;
+    return rc;
+}
 static void publish_detail(void){
     (void)pwrite(state,&detail,sizeof detail,20);
 }
@@ -180,7 +220,22 @@ static int monitor(pid_t guardian,const char *asset){
 #ifndef SESSION_TEST
     prctl(PR_SET_NAME,"pb-thermal",0,0,0);
 #endif
+    if(cancel || getppid()!=guardian)return B_INTERRUPTED;
+    int cmd=0;
+    if(pread(state,&cmd,4,4)!=4 || cmd || access(asset,R_OK))return B_INTERRUPTED;
+    if(!eligible() || !goal || !valid_mv(goal_mv))return B_UNSUPPORTED;
+    int pre=health();if(pre)return pre;
     *in_switch=1;
+    if(goal_mv>DEFAULT_MV){
+        if(!free_rail())return B_POWER;
+        in_switch[1]=goal_mv;
+        if(!claim_write(1) || !acquire_rail(goal_mv))return B_POWER;
+        expected_mv=goal_mv;
+        usleep(10000);
+        if(cancel || getppid()!=guardian || pread(state,&cmd,4,4)!=4 || cmd || access(asset,R_OK))
+            return B_INTERRUPTED;
+        if(!taken_rail(goal_mv))return B_POWER;
+    }
     int code=enable();
     if(!code){
         publish_detail();
@@ -188,13 +243,14 @@ static int monitor(pid_t guardian,const char *asset){
     }
     if(!code && !publish(B_OK)) code=B_FAIL;
     while(!code && !cancel && getppid()==guardian){
+        __atomic_fetch_add(&in_switch[2],1,__ATOMIC_RELAXED);
         int stop=0;
         if(pread(state,&stop,4,4)!=4){code=B_FAIL;break;}
         if(stop) break;
         if(access(asset,R_OK)){code=B_REMOVED;break;}
         if(actual()!=goal->mhz || !standby()){code=B_COOLING;break;}
         code=health();
-        if(!code) usleep(250000);
+        if(!code)usleep(goal_mv>DEFAULT_MV?100000:250000);
     }
     if(cancel || getppid()!=guardian) code=B_INTERRUPTED;
     return code;
@@ -204,39 +260,58 @@ static int supervise(const char *asset,int automatic){
     pid_t guardian=getpid(),child=fork();
     if(child<0) return B_FAIL;
     if(child==0){
+        if(prctl(PR_SET_PDEATHSIG,SIGTERM) || getppid()!=guardian)_exit(B_INTERRUPTED);
         int code=automatic?scan_monitor(guardian,asset):monitor(guardian,asset);
-        int rc=*in_switch?restore():0;
-        if(!rc)*in_switch=0;
+        int rc=undo();
         if(rc) code=rc;
         publish_detail();
         publish(code);
         _exit(code);
     }
     int status=0;
+    // Monitor progress, not the length of an active session. A killed or
+    // wedged worker must be reaped before the guardian can undo its changes.
+    int watch=!automatic && (goal_mv>DEFAULT_MV || goal->mhz>=1400);
+    int last=__atomic_load_n(&in_switch[2],__ATOMIC_RELAXED),stalled=0,timeout=0;
     for(;;){
-        if(cancel) kill(child,SIGTERM);
-        pid_t p=waitpid(child,&status,0);
+        if(cancel && !watch)kill(child,SIGTERM);
+        pid_t p=waitpid(child,&status,watch?WNOHANG:0);
         if(p==child) break;
         if(p<0 && errno!=EINTR) return B_INTERRUPTED;
+        if(watch){
+            int pulse=__atomic_load_n(&in_switch[2],__ATOMIC_RELAXED);
+            if(pulse!=last){last=pulse;stalled=0;}
+            if(cancel || stalled>=16)timeout++;
+            if(timeout==1)kill(child,SIGTERM);
+            if(timeout==6)kill(child,SIGKILL);
+            usleep(100000);
+            if(stalled<16)stalled++;
+        }
     }
-    if(!WIFEXITED(status)) return B_INTERRUPTED;
+    if(timeout || !WIFEXITED(status)) return B_INTERRUPTED;
     return WEXITSTATUS(status);
 }
 static int parse_action(const char *action,int *automatic,int *on){
     *automatic=!strcmp(action,"scan");
     *on=strcmp(action,"restore")!=0;
-    goal=*automatic || !*on?full_rate(DEFAULT_MHZ):full_action(action);
+    goal_mv=DEFAULT_MV;
+    goal=*automatic || !*on?full_rate(DEFAULT_MHZ):launch_pair(action,&goal_mv);
     return goal!=NULL;
 }
 static int run_session(const char *asset,int automatic,int on,int msg[5]){
-    int reason=B_OK;
+    int reason=B_OK,prior_mv=0,prior=read_claim(state,&prior_mv);
+    // After an interrupted previous session only an explicit restore is valid.
+    if(prior<0 || (prior && on)){publish(B_RECOVER);return B_RECOVER;}
     if(on){
+        if(!goal || !valid_mv(goal_mv) || (automatic && (goal->mhz!=DEFAULT_MHZ || goal_mv!=DEFAULT_MV))){
+            publish(B_UNSUPPORTED);return B_UNSUPPORTED;
+        }
         if(!eligible() || access(asset,R_OK)){publish(B_UNSUPPORTED);return 4;}
         reason=health();
         if(reason){publish(reason);return 4;}
         for(;;){
             reason=supervise(asset,automatic);
-            if(reason || cancel || *in_switch)break;
+            if(reason || cancel || *in_switch || in_switch[1])break;
             int request=0;
             if(pread(state,&request,4,4)!=4){reason=B_FAIL;break;}
             int next=handoff(automatic,request);
@@ -244,14 +319,16 @@ static int run_session(const char *asset,int automatic,int on,int msg[5]){
                 if(request!=CMD_STOP)reason=B_FAIL;
                 break;
             }
-            const FullRate *new_goal=full_rate(next==M_SCAN?DEFAULT_MHZ:command_mhz(request));
+            int next_mv=DEFAULT_MV;
+            const FullRate *new_goal=full_rate(next==M_SCAN?DEFAULT_MHZ:command_mhz(request,&next_mv));
             if(!new_goal){reason=B_FAIL;break;}
             // Retain the exclusive guard lock across a same-tap handoff.
             // The old worker has exited. Require a freshly verified stock
             // state before creating exactly one worker for the new mode.
             if(!eligible()){reason=B_COOLING;break;}
             if(access(asset,R_OK)){reason=B_REMOVED;break;}
-            goal=new_goal;
+            if(read_claim(state,&prior_mv)!=0){reason=B_RECOVER;break;}
+            goal=new_goal;goal_mv=next_mv;
             reason=health();if(reason)break;
             automatic=next==M_SCAN;
             memset(&detail,0,sizeof detail);
@@ -261,15 +338,20 @@ static int run_session(const char *asset,int automatic,int on,int msg[5]){
     }else{
         // A user can also turn off an orphaned, recognised rate. This
         // path never programs a higher frequency or claims unknown clocks.
-        goal=full_rate(actual());
+        goal=full_rate(prior?prior:actual());
         if(!goal){publish(B_UNSUPPORTED);return 4;}
+        if(prior){
+            if(rd(MPLL)!=goal->csr && rd(MPLL)!=STOCK){publish(B_RECOVER);return B_RECOVER;}
+            goal_mv=prior_mv;in_switch[1]=prior_mv;
+        }
+        *in_switch=1;
     }
     // The worker may have died at any step, including after restoring
     // the clock but before clearing the shared in-flight flag.
-    if(!on || *in_switch){
-        int rc=restore();
-        if(rc) reason=rc;
-        else *in_switch=0;
+    if(*in_switch || in_switch[1]){
+        int rc=undo();
+        if(rc)reason=rc;
+        else if(on && !reason)reason=B_INTERRUPTED;
     }
     publish(reason);
     return reason;

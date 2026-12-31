@@ -5,7 +5,7 @@
 #include "textwork.h"
 #include "penkey.h"
 #include "video.h"
-enum { HOME, RUN, REPORT, DETAIL, STRESS, TOOLS, TEXT_TEST, VIDEO_SETUP, FREQ_PICK, FREQ_CONFIRM };
+enum { HOME, RUN, REPORT, DETAIL, STRESS, TOOLS, TEXT_TEST, VIDEO_SETUP, FREQ_PICK, VOLT_PICK, FREQ_CONFIRM };
 enum { READY, ACTIVE, PAUSED, DONE };
 typedef struct {
     int state,reason,temp,peak,blocks,points;
@@ -22,6 +22,7 @@ typedef struct {
     int view,selection,idx,round,detail,notice;
     int top,left,right;
     int choice,edit,from,prev_mode,prev_mhz;
+    int choice_mv,edit_mv,draft_mv,prev_mv,confirm_target;
     uint64_t confirm_after;
     Stress stress;
     PenWatch watch;

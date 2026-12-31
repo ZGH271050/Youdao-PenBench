@@ -12,10 +12,23 @@
 #ifndef STATE
 #define STATE "/tmp/penbench-8001797697600226-clock"
 #endif
-#include "identity.h"
 #define STOCK 0x05508101u
 #define TARGET 0x07608101u
+#define DCDC2_ROOT "/sys/class/regulator/regulator.2/"
+// The original state header and diagnostics occupy bytes 0..43. A valid
+// nonzero claim indicates that this helper may have a voltage request to undo.
+enum { CLAIM_OFFSET=44 };
+static inline int read_claim(int fd,int *mv){
+    uint32_t words[2]={0};
+    ssize_t got=pread(fd,words,sizeof words,CLAIM_OFFSET);
+    *mv=0;
+    if(got==0 || (got==sizeof words && !words[0] && !words[1]))return 0;
+    if(got!=sizeof words || words[1]!=(words[0]^0x56434c37u))return -1;
+    int mhz=command_mhz((int)words[0],mv);
+    return mhz && *mv>DEFAULT_MV?mhz:-1;
+}
 enum { SELECT=0x20, BYPASS=0x30, DIV0=0x40, DIV1=0x44, STATUS=0x904, MPLL=0x908, FPLL=0x910 };
+#include "identity.h"
 static inline int state_fd(int flags){
     int fd=open(STATE,flags|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK,0600);
     struct stat st;
