@@ -9,19 +9,20 @@ static int simulated(void){return temp;}
 #define temperature simulated
 #include "../native/screen.c"
 #undef temperature
-static int pref=DEFAULT_MHZ,requests;
-int boost_preference(void){return pref;}
-int boost_save(int mhz){assert(full_rate(mhz));pref=mhz;return 1;}
+static int pref=DEFAULT_MHZ,saved_mv=DEFAULT_MV,requests;
+int boost_preference(int *mv){*mv=saved_mv;return pref;}
+int boost_save(int mhz,int mv){assert(full_rate(mhz) && valid_mv(mv));pref=mhz;saved_mv=mv;return 1;}
 void boost_refresh(Boost *b){
     if(b->mode!=M_MANUAL)b->mhz=STOCK_MHZ;
     else if(!full_rate(b->mhz))b->mhz=DEFAULT_MHZ;
+    if(b->mode!=M_MANUAL || !b->mv)b->mv=DEFAULT_MV;
     b->guarded=b->mode!=M_OFF;
 }
-int boost_request(Boost *b,int next,int mhz,int confirmed){
-    if(next==M_MANUAL)assert(allowed_full(mhz,confirmed));
-    else if(next==M_SCAN)assert(mhz==DEFAULT_MHZ && !confirmed);
-    else assert(next==M_OFF && mhz==STOCK_MHZ && !confirmed);
-    requests++;b->mode=next;b->mhz=mhz;boost_refresh(b);
+int boost_request(Boost *b,int next,int mhz,int mv,int confirmed){
+    if(next==M_MANUAL)assert(allowed_full(mhz,mv,confirmed));
+    else if(next==M_SCAN)assert(mhz==DEFAULT_MHZ && mv==DEFAULT_MV && !confirmed);
+    else assert(next==M_OFF && mhz==STOCK_MHZ && mv==DEFAULT_MV && !confirmed);
+    requests++;b->mode=next;b->mhz=mhz;b->mv=mv;boost_refresh(b);
     return 1;
 }
 void video_refresh(Video *v){v->error=0;}
@@ -148,9 +149,9 @@ static void rate_checks(void){
             assert(u.view==FREQ_CONFIRM && u.boost.mhz==mhz);
             tap(&u,21,back);assert(u.view==FREQ_PICK && u.boost.mhz==mhz && pref==mhz);
             tap(&u,x,y);assert(u.view==FREQ_CONFIRM);u.confirm_after=1;assert(confirm_tick(&u));
-            tap(&u,x,y);assert(u.boost.mhz==(i==15?1225:1400) && u.view==HOME);
+            tap(&u,x,y);assert(u.boost.mhz==(i==15?1325:1500) && u.view==HOME);
             tap(&u,open,y);select_rate(&u,0);tap(&u,x,y);
-            assert(u.boost.mhz==1025 && u.choice==1025 && u.view==HOME);
+            assert(u.boost.mhz==1050 && u.choice==1050 && u.view==HOME);
             tap(&u,sw,y);assert(u.boost.mode==M_OFF);
         }
         tap(&u,open,y);select_rate(&u,15);tap(&u,x,y);tap(&u,sw,y);
@@ -166,10 +167,57 @@ static void rate_checks(void){
     pref=DEFAULT_MHZ;
     puts("OK: 16 rates x 10 layouts, no writes on selection, save, cancel, app hide, double tap, explicit re-confirm, live switch, stale mode and text interlock");
 }
+static void voltage_checks(void){
+    int spans[][2]={{8,552},{180,552},{244,552},{8,380},{8,316}};
+    for(int up=0;up<2;up++)for(int j=0;j<5;j++)for(int i=0;i<16;i++)for(int k=0;k<6;k++){
+        int mv=900+10*k,mhz=full_rates[i].mhz;
+        Screen u={.top=up,.left=spans[j][0],.right=spans[j][1],.selection=ALL,.choice=1200,.choice_mv=900};
+        HomeRow r=home_row(&u);int y=up?26:141,open=r.choose+r.choose_w/2,sw=r.full+12;
+        int vx=volt_left(&u)+10,x=u.right-25,vy=VOLT_Y+23+55*up,cx=VOLT_X+k*VOLT_DX+30;
+        int n=requests;
+        boost_refresh(&u.boost);
+        tap(&u,open,y);select_rate(&u,i);
+        tap(&u,vx,y);assert(u.view==VOLT_PICK && u.draft_mv==900);
+        tap(&u,cx,vy);assert(u.draft_mv==mv && u.edit_mv==900);
+        tap(&u,VOLT_X+VOLT_W,vy);assert(u.draft_mv==mv);
+        tap(&u,u.left+15,y);assert(u.view==FREQ_PICK && u.edit_mv==900);
+        tap(&u,vx,y);tap(&u,cx,vy);tap(&u,x,y);
+        assert(u.view==FREQ_PICK && u.edit_mv==mv && u.edit==mhz && u.choice_mv==900);
+        tap(&u,x,y);assert(u.view==HOME && u.choice_mv==mv && u.choice==mhz);
+        assert(requests==n && u.boost.mhz==1000 && u.boost.mv==900);
+        tap(&u,sw,y);
+        if(needs_confirm(mhz,mv)){
+            assert(u.view==FREQ_CONFIRM && u.confirm_after && u.confirm_target==confirm_pair(mhz,mv));
+            tap(&u,x,y);assert(requests==n);
+            tap(&u,u.left+10,y);assert(u.view==HOME && !u.confirm_target && requests==n);
+            tap(&u,sw,y);u.confirm_after=1;assert(confirm_tick(&u));u.edit_mv=mv==900?910:900;
+            tap(&u,x,y);assert(u.view==HOME && requests==n && u.notice==9);
+            tap(&u,sw,y);u.confirm_after=1;assert(confirm_tick(&u));tap(&u,x,y);
+        }
+        assert(requests==n+1 && u.boost.mhz==mhz && u.boost.mv==mv);
+        stop(&u);assert(u.boost.mhz==mhz && u.boost.mv==mv && !u.confirm_target);
+        // Voltage-only handoff at the same MHz, including an interrupted confirmation.
+        int next=mv==950?910:950;
+        tap(&u,open,y);tap(&u,vx,y);tap(&u,VOLT_X+(next-900)/10*VOLT_DX+30,vy);
+        tap(&u,x,y);tap(&u,x,y);
+        assert(u.view==FREQ_CONFIRM && u.prev_mv==mv && u.prev_mhz==mhz && u.edit_mv==next);
+        tap(&u,u.left+10,y);assert(u.view==FREQ_PICK && u.boost.mv==mv);
+        tap(&u,x,y);u.confirm_after=1;assert(confirm_tick(&u));tap(&u,x,y);
+        assert(u.view==HOME && u.boost.mv==next && u.boost.mhz==mhz && requests==n+2);
+        tap(&u,r.dynamic+5,y);assert(u.boost.mode==M_SCAN && u.boost.mv==DEFAULT_MV);
+        tap(&u,sw,y);assert(u.view==FREQ_CONFIRM && u.edit_mv==next);
+        stop(&u);assert(u.boost.mode==M_SCAN && u.view==HOME && !u.confirm_target);
+        tap(&u,r.dynamic+5,y);assert(u.boost.mode==M_OFF);
+        tap(&u,open,y);tap(&u,216,up?72:17);tap(&u,x,y);
+        assert(u.choice==1200 && u.choice_mv==900 && u.boost.mode==M_OFF && requests==n+4);
+    }
+    puts("OK: 96 pairs x 10 layouts, draft/cancel, voltage-only handoff, stale confirmation, hide, defaults and stock scan");
+}
 void clock_checks(void);
 
 void state_checks(void){
     clock_checks();
+    voltage_checks();
     scan_checks();
     rate_checks();
     Report r={.mask=ALL,.signature=MAGIC};
