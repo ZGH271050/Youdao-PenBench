@@ -33,15 +33,10 @@ try {
         Copy-Item -LiteralPath $zig -Destination $cc -Force
     }
     $env:PEN_STAGE=$stage
-    # No device is eligible for clock changes in a default public build.
-    $serial = 'UNCONFIGURED'
-    if ($env:PEN_SERIAL) {
-        if ($env:PEN_SERIAL -cnotmatch '^[A-Z0-9]{16}$') { throw 'Invalid PEN_SERIAL' }
-        $serial = $env:PEN_SERIAL
-    }
-    Set-Content -LiteralPath build/device_serial.h -Encoding ASCII -Value ('#define PEN_SERIAL "' + $serial + '"')
     $flags=@('cc','-target','arm-linux-gnueabihf.2.23','-mcpu=cortex_a7','-std=gnu11','-O3','-Wall','-Wextra','-Ibuild','-Inative','-s')
     if ($Probe) {
+        & $cc @flags test/identity.c -o build/identity
+        Confirm-ProcessSuccess 'read-only identity check'
         & $cc @flags test/probe.c test/state.c test/clock.c -ffunction-sections '-Wl,--gc-sections' -lm -o build/probe
         Confirm-ProcessSuccess 'probe'
         return
