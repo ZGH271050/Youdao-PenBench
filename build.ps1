@@ -35,6 +35,8 @@ try {
     $env:PEN_STAGE=$stage
     $flags=@('cc','-target','arm-linux-gnueabihf.2.23','-mcpu=cortex_a7','-std=gnu11','-O3','-Wall','-Wextra','-Ibuild','-Inative','-s')
     if ($Probe) {
+        & $cc @flags test/rail_mock.c -o build/rail_mock
+        Confirm-ProcessSuccess 'simulated regulator'
         & $cc @flags test/identity.c -o build/identity
         Confirm-ProcessSuccess 'read-only identity check'
         & $cc @flags test/probe.c test/state.c test/clock.c -ffunction-sections '-Wl,--gc-sections' -lm -o build/probe
