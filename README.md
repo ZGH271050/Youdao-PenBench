@@ -1,21 +1,27 @@
-# 有道词典笔极速跑分 · PenBench 1.8.1
+# 有道词典笔极速跑分 · PenBench 1.8.2
 
 > [!WARNING]
 > **测试机曾在 1.600 GHz / 0.950 V 时重启。** 即使界面允许继续，也不能据此判断组合安全。**实验性调压功能可能损坏硬件。** DCDC2 可能与其他器件共用，CV1826 的安全电压上限尚未确认。高频或加压可能造成死机、重启、数据丢失或永久损坏。请先备份重要内容，日常跑分建议关闭两个超频开关。
 >
 > **退出应用不会停止全程超频，也不会撤销加压。没有 60 秒自动停止。** 更新、卸载或回退前，关闭全程和动态超频及视频加速，在选频页右上角核对当前值已恢复为 **1.000 GHz / 0.900 V**。如果无法恢复，请停止测试并重启设备。
 
-[下载 1.8.1 AMR](https://github.com/ZGH271050/Youdao-PenBench/releases/download/v1.8.1/PenBench-1.8.1.amr) · [安装包和离线图解](https://github.com/ZGH271050/Youdao-PenBench/releases/download/v1.8.1/PenBench-1.8.1.zip) · [本版源码](https://github.com/ZGH271050/Youdao-PenBench/archive/refs/tags/v1.8.1.zip) · [保留原厂电压的 1.6.3](https://github.com/ZGH271050/Youdao-PenBench/releases/tag/v1.6.3)
+[下载 1.8.2 AMR](https://github.com/ZGH271050/Youdao-PenBench/releases/download/v1.8.2/PenBench-1.8.2.amr) · [安装包和离线图解](https://github.com/ZGH271050/Youdao-PenBench/releases/download/v1.8.2/PenBench-1.8.2.zip) · [本版源码](https://github.com/ZGH271050/Youdao-PenBench/archive/refs/tags/v1.8.2.zip) · [保留原厂电压的 1.6.3](https://github.com/ZGH271050/Youdao-PenBench/releases/tag/v1.6.3)
 
 面向有道词典笔 S6 Pro 的性能测试小程序，支持 CPU、内存、软件绘图跑分和 CPU 持续压测。两个版本使用同一应用编号。只需跑分或不希望使用调压功能时，可选 1.6.3。旧版仍有超频风险。
 
-## 1.8.1 更新与风险记录
+## 1.8.2 更新与风险记录
 
-**选频不会自动加压。** 1.8.1 提供 9 个全程超频档和 11 个 DCDC2 电压档，99 种组合都可以手动选择。1.60 GHz 配 0.950 V 时这支笔曾重启。新版会显示警告，仍可继续选择和保存。开启高于 1.20 GHz 的档位或使用任何加压值，每次都需要确认频率与电压。
+**确认页顶部把实时温度和保护上限分成两行。** 绿色「实时温度」显示芯片与电池的传感器读数，保留一位小数，约每秒更新。读数达到对应上限会变红，读取失败显示「未读到」。橙色「保护上限」固定显示 CPU 75°C、电池 45°C。右上角单独显示当前频率和电压，左侧大字是待确认的目标。
+
+![1.8.2 确认页顶部的实时温度和保护上限](shots/confirm182.png)
+
+
+
+**选频不会自动加压。** 1.8.2 提供 9 个全程超频档和 11 个 DCDC2 电压档，99 种组合都可以手动选择。1.60 GHz 配 0.950 V 时这支笔曾重启。新版会显示警告，仍可继续选择和保存。开启高于 1.20 GHz 的档位或使用任何加压值，每次都需要确认频率与电压。
 
 **默认目标为 1.200 GHz、0.900 V。** 两个开关都关闭时，实测为 1.000 GHz、0.900 V。全程模式开启后会一直保持到手动关闭、触发保护或重启，退出应用仍然有效。动态模式只用原压，目标固定为 1.200 GHz。
 
-![1.8.1 原频待机，目标为 1.200 GHz，当前为 1.000 GHz](shots/restored181.png)
+![原频待机，目标为 1.200 GHz，当前为 1.000 GHz](shots/restored181.png)
 
 ## 全程超频的频率和电压
 
@@ -48,7 +54,7 @@
 | 1.550 GHz | 本次只检查软件逻辑和界面，没有实际升频 |
 | 1.600 GHz、0.900～0.950 V | 0.950 V 时切换期间曾重启。更低电压会提示这条记录，没有在各档重试 |
 | 1.600 GHz、0.960～0.990 V | 没有验证这些组合的硬件稳定性 |
-| 1.600 GHz、1.000 V | USB 充电时通过一次 60.007 秒短测。电池供电的一轮约 40.6 秒时因测速检查退出 |
+| 1.600 GHz、1.000 V | USB 充电时通过一次 60.007 秒短测。电池供电复测也正常完成了 60 秒短测（机主反馈）。早前一轮约 40.6 秒时因测速检查退出 |
 
 **选得上不代表可以长期运行。** 软件没有把 60 秒当作日用保证或自动停止时间。DCDC2 可能与其他器件共用，尚不清楚 CV1826 的额定电压上限。加压可能造成永久损伤，发生硬锁死时软件无法保证回退。重要数据请先保存，重视可靠性时请保持原频原压。
 
@@ -61,8 +67,8 @@
 本版用于支持第三方 AMR 小程序的 S6 Pro。使用已有的小程序安装工具打开 AMR 即可。下载 ZIP 的用户先解压，里面的 HTML 选频指南可以离线阅读。如果设备已启用 ADB 并允许使用 miniapp_cli，也可在安装包所在目录执行以下命令。
 
 ```sh
-adb push PenBench-1.8.1.amr /userdisk/PenBench-1.8.1.amr
-adb shell miniapp_cli install /userdisk/PenBench-1.8.1.amr
+adb push PenBench-1.8.2.amr /userdisk/PenBench-1.8.2.amr
+adb shell miniapp_cli install /userdisk/PenBench-1.8.2.amr
 ```
 
 1. 打开「极速跑分」，保持两个超频开关关闭，先测原频表现。
@@ -94,7 +100,7 @@ adb shell miniapp_cli install /userdisk/PenBench-1.8.1.amr
 
 ## 从源码构建
 
-[浏览本版源码](https://github.com/ZGH271050/Youdao-PenBench/tree/v1.8.1)
+[浏览本版源码](https://github.com/ZGH271050/Youdao-PenBench/tree/v1.8.2)
 
 - `native/` 包含测试内核、界面绘制、时钟守护及离线处理模块。
 - `ui/` 包含小程序入口、应用信息和图标。
@@ -118,6 +124,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Probe
 
 | 文件 | SHA-256 |
 | --- | --- |
-| PenBench-1.8.1.amr | `d26fe5c9773bb7adc47b58028395542c2e4365bd8c21970ad0476d5a75f42eff` |
-| PenBench-1.8.1.zip | `fa4574194f9605e0b8845f33bbbe7e7931ea489351a242a6b81116ff9065e5e4` |
+| PenBench-1.8.2.amr | `62eca1c3debc98e957901ed4a54d614a44e9b75801576b74258c7513698da404` |
+| PenBench-1.8.2.zip | `814486ee3fe410454a86869078d08fee0b2b938a18ff7d2cc4190b5ae9f38d75` |
 
